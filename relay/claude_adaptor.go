@@ -1090,7 +1090,13 @@ func (a *ClaudeToOpenAIAdaptor) convertOpenAIToClaude(openaiBody []byte, model s
 				}
 				if args, ok := tcMap["function"].(map[string]any); ok {
 					if arguments, ok := args["arguments"].(string); ok {
-						toolUse["input"] = arguments
+						// Parse JSON string to object for Claude's input field
+						var parsedInput any
+						if err := json.Unmarshal([]byte(arguments), &parsedInput); err == nil {
+							toolUse["input"] = parsedInput
+						} else {
+							toolUse["input"] = arguments
+						}
 					}
 				}
 				content = append(content, toolUse)

@@ -85,7 +85,7 @@ func (cb *CircuitBreaker) Allow() bool {
 		// Check if timeout has passed
 		if time.Since(cb.lastFailTime) > cb.timeout {
 			cb.state = "half-open"
-			cb.halfOpenUsed = 0
+			cb.halfOpenUsed = 1
 			return true
 		}
 		return false

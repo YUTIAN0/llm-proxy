@@ -102,6 +102,18 @@ func RelayHandler(c *gin.Context) {
 		}
 	}
 
+	// For Gemini CLI, extract model from URL path (/v1beta/models/{model}:generateContent)
+	if strings.Contains(path, "/models/") && (strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent")) {
+		if idx := strings.Index(path, "/models/"); idx >= 0 {
+			remaining := path[idx+len("/models/"):]
+			if colonIdx := strings.Index(remaining, ":"); colonIdx >= 0 {
+				if bodyModel == "" {
+					bodyModel = remaining[:colonIdx]
+				}
+			}
+		}
+	}
+
 	// Determine initial channel and format
 	ch, akConfig, fmt_ := resolveChannel(path, bodyModel, c, clientAPIKey)
 	if ch == nil {
@@ -586,6 +598,16 @@ func resolveChannel(path string, bodyModel string, c *gin.Context, clientAPIKey 
 		format = "claude"
 		return ch, nil, format
 	} else if strings.Contains(path, "/models/") && (strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent")) {
+		// Extract model from Gemini path: /v1beta/models/{model}:generateContent
+		if idx := strings.Index(path, "/models/"); idx >= 0 {
+			remaining := path[idx+len("/models/"):]
+			if colonIdx := strings.Index(remaining, ":"); colonIdx >= 0 {
+				pathModel := remaining[:colonIdx]
+				if bodyModel == "" {
+					bodyModel = pathModel
+				}
+			}
+		}
 		ch := channel.GetDefault()
 		format = "gemini_to_openai"
 		return ch, nil, format
@@ -642,6 +664,11 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	// DEBUG: log routing decisions
 	debugLog("[ROUTING] channel=%s, format=%s, model=%s, is_stream=%v, origin_model=%s, upstream_model=%s, thinking=%s",
 		info.ChannelName, info.Format, bodyModel, info.IsStream, info.OriginModel, info.UpstreamModel, info.ThinkingLevel)
+
+	// Set OriginModel from bodyModel if not already set (needed for Gemini URL path model)
+	if info.OriginModel == "" {
+		info.OriginModel = bodyModel
+	}
 
 	adaptor := adaptorOverride
 	if adaptor == nil {

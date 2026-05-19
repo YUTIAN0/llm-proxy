@@ -705,10 +705,17 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 			case map[string]any:
 				t, _ := v["type"].(string)
 				if t == "function" {
-					if name, ok := v["name"].(string); ok && name != "" {
-						claudeReq["tool_choice"] = map[string]any{
-							"type": "any",
-							"name": name,
+					// OpenAI: {"type": "function", "function": {"name": "..."}}
+					// Claude: {"type": "tool", "name": "..."}
+					functionObj, _ := v["function"].(map[string]any)
+					if functionObj != nil {
+						if name, ok := functionObj["name"].(string); ok && name != "" {
+							claudeReq["tool_choice"] = map[string]any{
+								"type": "tool",
+								"name": name,
+							}
+						} else {
+							claudeReq["tool_choice"] = v
 						}
 					} else {
 						claudeReq["tool_choice"] = v
@@ -805,6 +812,7 @@ func ClaudeToResponsesResponse(claudeResp map[string]any, model string) (*dto.Op
 	if contentBlocks, ok := claudeResp["content"].([]any); ok && len(contentBlocks) > 0 {
 		var outputItems []dto.ResponsesOutput
 		hasToolUse := false
+		var textParts []dto.ResponsesOutputContent
 
 		for _, block := range contentBlocks {
 			blockMap, ok := block.(map[string]any)
@@ -817,14 +825,9 @@ func ClaudeToResponsesResponse(claudeResp map[string]any, model string) (*dto.Op
 			case "text":
 				text, _ := blockMap["text"].(string)
 				if text != "" {
-					outputItems = append(outputItems, dto.ResponsesOutput{
-						Type:   "message",
-						ID:     fmt.Sprintf("msg_%d", time.Now().UnixNano()),
-						Status: "completed",
-						Role:   "assistant",
-						Content: []dto.ResponsesOutputContent{
-							{Type: "output_text", Text: text},
-						},
+					textParts = append(textParts, dto.ResponsesOutputContent{
+						Type: "output_text",
+						Text: text,
 					})
 				}
 			case "tool_use":
@@ -847,16 +850,34 @@ func ClaudeToResponsesResponse(claudeResp map[string]any, model string) (*dto.Op
 					Arguments: argsRaw,
 				})
 			case "thinking":
-				// Skip thinking blocks in Responses API
+				// Skip thinking blocks - not exposed in Responses API
 				continue
 			}
+
+			// If we have tool_use blocks, we need to insert the text message before them
+			if hasToolUse && len(textParts) > 0 {
+				outputItems = append([]dto.ResponsesOutput{{
+					Type:    "message",
+					ID:      fmt.Sprintf("msg_%d", time.Now().UnixNano()),
+					Status:  "completed",
+					Role:    "assistant",
+					Content: textParts,
+				}}, outputItems...)
+				textParts = nil
+			}
+		}
+		// Append remaining text parts as a message output
+		if len(textParts) > 0 {
+			outputItems = append(outputItems, dto.ResponsesOutput{
+				Type:    "message",
+				ID:      fmt.Sprintf("msg_%d", time.Now().UnixNano()),
+				Status:  "completed",
+				Role:    "assistant",
+				Content: textParts,
+			})
 		}
 
-		if hasToolUse {
-			resp.Output = outputItems
-		} else {
-			resp.Output = outputItems
-		}
+		resp.Output = outputItems
 	}
 
 	// Usage

@@ -128,6 +128,7 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 			case []any:
 				// Check if it's simple text content parts
 				var texts []string
+				var imageParts []map[string]any
 				for _, part := range c {
 					if m, ok := part.(map[string]any); ok {
 						textType, _ := m["type"].(string)
@@ -137,18 +138,29 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 							}
 						} else if textType == "input_image" {
 							// Convert to OpenAI image_url format
-							if imageURL, ok := m["image_url"].(string); ok {
-								texts = append(texts, "") // placeholder
-								// We'll handle multimodal separately if needed
-								_ = imageURL
+							if imageURL, ok := m["image_url"].(string); ok && imageURL != "" {
+								imageParts = append(imageParts, map[string]any{
+									"type": "image_url",
+									"image_url": map[string]any{
+										"url": imageURL,
+									},
+								})
 							}
 						}
 					}
 				}
-				if len(texts) > 0 {
+				if len(texts) > 0 && len(imageParts) > 0 {
+					// Mixed: build array with both text and images
+					var parts []map[string]any
+					parts = append(parts, map[string]any{"type": "text", "text": strings.Join(texts, "\n")})
+					parts = append(parts, imageParts...)
+					content = parts
+				} else if len(texts) > 0 {
 					content = strings.Join(texts, "\n")
+				} else if len(imageParts) > 0 {
+					content = imageParts
 				} else {
-					content = fmt.Sprintf("%v", contentRaw)
+					content = fmt.Sprintf("%v", c)
 				}
 			default:
 				content = fmt.Sprintf("%v", contentRaw)

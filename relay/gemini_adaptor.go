@@ -92,6 +92,7 @@ func (a *GeminiToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 				var toolCalls []dto.ToolCall
 				var toolResultContent string
 				var toolResultID string
+				toolCallIdx := 0
 
 				for _, p := range parts {
 					partMap, ok := p.(map[string]any)
@@ -116,20 +117,21 @@ func (a *GeminiToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 							}
 						}
 						toolCalls = append(toolCalls, dto.ToolCall{
-							ID:   fmt.Sprintf("call_%s", name),
+							ID:   fmt.Sprintf("call_%s_%d", name, toolCallIdx),
 							Type: "function",
 							Function: dto.FunctionResponse{
 								Name:      name,
 								Arguments: argsJSON,
 							},
 						})
+						toolCallIdx++
 						continue
 					}
 
 					// Function response
 					if fr, ok := partMap["functionResponse"].(map[string]any); ok {
 						name, _ := fr["name"].(string)
-						toolResultID = fmt.Sprintf("call_%s", name)
+						toolResultID = fmt.Sprintf("call_%s_0", name)
 						respContent := fr["response"]
 						if b, err := json.Marshal(respContent); err == nil {
 							toolResultContent = string(b)
@@ -664,7 +666,7 @@ func (a *GeminiToOpenAIAdaptor) geminiSseToClaude(c *gin.Context, geminiResp map
 			args, _ := fc["args"].(map[string]any)
 			argsJSON, _ := json.Marshal(args)
 			toolCalls = append(toolCalls, map[string]any{
-				"id":   fmt.Sprintf("call_%s", name),
+				"id":   fmt.Sprintf("call_%s_%d", name, len(toolCalls)),
 				"type": "function",
 				"function": map[string]any{
 					"name":      name,
