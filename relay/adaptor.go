@@ -36,6 +36,7 @@ type RelayInfo struct {
 	OutputTokens           int
 	PreCountTokens         int // input tokens counted via tiktoken before sending to upstream
 	LastUpstreamStatusCode int // HTTP status code from last upstream response, used by auto-detect
+	ThinkingLevel          string // "high", "medium", "low", "none", or "" (no suffix)
 }
 
 // SSE event structs to maintain correct field order in JSON output.
@@ -200,6 +201,8 @@ func GetAdaptorByFormat(format string, mode int) Adaptor {
 		return &ResponsesAdaptor{}
 	case "responses_compact":
 		return &ResponsesCompactAdaptor{}
+	case "responses_to_claude":
+		return &ResponsesToClaudeAdaptor{}
 	default:
 		return &OpenAIAdaptor{}
 	}

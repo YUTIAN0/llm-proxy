@@ -11,7 +11,9 @@ import (
 
 // ResponsesRequestToChatRequest converts an OpenAI Responses API request to Chat Completions format.
 // This is used when a client sends a Responses-format request but the upstream only supports Chat Completions.
-func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest) (*dto.OpenAIChatRequest, error) {
+// If thinkingLevel is non-empty (e.g. "high", "none"), it is used as a fallback reasoning_effort
+// when the request does not already specify one.
+func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLevel string) (*dto.OpenAIChatRequest, error) {
 	if req == nil {
 		return nil, fmt.Errorf("request is nil")
 	}
@@ -253,6 +255,8 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest) (*dto.OpenAI
 	// reasoning
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
 		chatReq.ReasoningEffort = req.Reasoning.Effort
+	} else if thinkingLevel != "" {
+		chatReq.ReasoningEffort = thinkingLevel
 	}
 
 	return chatReq, nil

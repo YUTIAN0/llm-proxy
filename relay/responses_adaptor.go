@@ -47,7 +47,7 @@ func (a *ResponsesAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, reque
 	info.UpstreamModel = channel.ResolveModelAlias(responsesReq.Model)
 
 	// Convert Responses → Chat Completions
-	chatReq, err := ResponsesRequestToChatRequest(&responsesReq)
+	chatReq, err := ResponsesRequestToChatRequest(&responsesReq, info.ThinkingLevel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert responses to chat: %w", err)
 	}

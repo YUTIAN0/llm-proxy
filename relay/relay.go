@@ -166,6 +166,14 @@ func RelayHandler(c *gin.Context) {
 			log.Printf("[relay] retry attempt %d/%d, channel=%s", attempt+1, maxAttempts, retryChannels[attempt].Name)
 		}
 
+		// Check circuit breaker
+		cb := getChannelCircuitBreaker(retryChannels[attempt].Name)
+		if cb != nil && !cb.Allow() {
+			log.Printf("[circuit-breaker] channel %s is open, skipping", retryChannels[attempt].Name)
+			lastErr = fmt.Errorf("circuit breaker open for channel %s", retryChannels[attempt].Name)
+			continue
+		}
+
 		var err error
 		if info.Format == "responses" {
 			err = handleResponsesAutoDetect(c, path, mode, info, body, retryChannels[attempt], bodyModel, startTime)
@@ -174,6 +182,16 @@ func RelayHandler(c *gin.Context) {
 		} else {
 			err = sendAndHandleRequestWithAdaptor(c, path, mode, info, body, retryChannels[attempt], nil, bodyModel, startTime)
 		}
+
+		// Record circuit breaker result
+		if cb != nil {
+			if err != nil {
+				cb.RecordFailure()
+			} else {
+				cb.RecordSuccess()
+			}
+		}
+
 		if err == nil {
 			return
 		}
@@ -201,6 +219,16 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 		}
 	}
 	upstreamModel := channel.ResolveModelAlias(model)
+
+	// Check passthrough mode
+	if ch.Passthrough == "always" {
+		debugLog("[RESPONSES DETECT] passthrough=always for %s:%s", ch.Name, upstreamModel)
+		return doResponsesPassthrough(c, info, body, ch, model)
+	}
+	if ch.Passthrough == "never" {
+		debugLog("[RESPONSES DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, model, startTime)
+	}
 
 	// Check cache
 	supported, known := supportsResponses(ch.Name, upstreamModel)
@@ -231,6 +259,9 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 	// Upstream doesn't support Responses — mark and fall back to conversion
 	markResponsesSupport(ch.Name, upstreamModel, false)
 	log.Printf("[responses] model %s on channel %s does not support Responses API, using conversion", upstreamModel, ch.Name)
+	if ch.Format == "claude" {
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, &ResponsesToClaudeAdaptor{}, model, startTime)
+	}
 	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, model, startTime)
 }
 
@@ -338,6 +369,16 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 		}
 	}
 	upstreamModel := channel.ResolveModelAlias(model)
+
+	// Check passthrough mode
+	if ch.Passthrough == "always" {
+		debugLog("[COMPACT DETECT] passthrough=always for %s:%s", ch.Name, upstreamModel)
+		return doCompactPassthrough(c, info, body, ch, model)
+	}
+	if ch.Passthrough == "never" {
+		debugLog("[COMPACT DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
+		return doCompactConversion(c, info, body, ch, model)
+	}
 
 	// Check cache
 	supported, known := supportsCompact(ch.Name, upstreamModel)
@@ -588,9 +629,19 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		info.Format = ch.Format
 	}
 
+	// Parse thinking/reasoning model suffix
+	baseModel, thinkingLevel := parseModelThinkingSuffix(bodyModel)
+	if thinkingLevel != "" {
+		info.ThinkingLevel = thinkingLevel
+	}
+	// Use the base model for the request
+	if baseModel != bodyModel {
+		bodyModel = baseModel
+	}
+
 	// DEBUG: log routing decisions
-	debugLog("[ROUTING] channel=%s, format=%s, model=%s, is_stream=%v, origin_model=%s, upstream_model=%s",
-		info.ChannelName, info.Format, bodyModel, info.IsStream, info.OriginModel, info.UpstreamModel)
+	debugLog("[ROUTING] channel=%s, format=%s, model=%s, is_stream=%v, origin_model=%s, upstream_model=%s, thinking=%s",
+		info.ChannelName, info.Format, bodyModel, info.IsStream, info.OriginModel, info.UpstreamModel, info.ThinkingLevel)
 
 	adaptor := adaptorOverride
 	if adaptor == nil {
@@ -694,6 +745,16 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		return nil
 	}
 
+	if info.IsStream && info.Format == "responses_to_claude" {
+		if streamErr := adaptor.(*ResponsesToClaudeAdaptor).streamClaudeToResponses(c, httpResp, info); streamErr != nil {
+			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
+			return streamErr
+		}
+		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		return nil
+	}
+
 	result, err := adaptor.DoResponse(c, httpResp, info)
 	if err != nil {
 		return err
@@ -745,6 +806,23 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 	c.JSON(httpResp.StatusCode, result)
 	return nil
+}
+
+// parseModelThinkingSuffix extracts thinking level from model name suffix.
+// Model names ending with "-thinking" get reasoning set to "high".
+// Model names ending with "-nothinking" get reasoning set to "none".
+// Returns the base model name and the thinking level (empty string if no suffix).
+func parseModelThinkingSuffix(model string) (string, string) {
+	if model == "" {
+		return model, ""
+	}
+	if strings.HasSuffix(model, "-thinking") {
+		return strings.TrimSuffix(model, "-thinking"), "high"
+	}
+	if strings.HasSuffix(model, "-nothinking") {
+		return strings.TrimSuffix(model, "-nothinking"), "none"
+	}
+	return model, ""
 }
 
 func shouldRetry(resp *http.Response) bool {

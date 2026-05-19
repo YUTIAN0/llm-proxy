@@ -18,6 +18,7 @@ type Config struct {
 	Retry          RetryConfig     `yaml:"retry"`
 	ParamOverride  []ParamOverrideRule `yaml:"param_override"`
 	HealthCheck    HealthCheckConfig `yaml:"health_check"`
+	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
 }
 
 type ServerConfig struct {
@@ -33,12 +34,13 @@ type TLSConfig struct {
 }
 
 type ChannelConfig struct {
-	Name    string            `yaml:"name"`
-	APIKey  string            `yaml:"api_key"`
-	BaseURL string            `yaml:"base_url"`
-	Format  string            `yaml:"format"` // "openai", "claude", "gemini"
-	Models  []string          `yaml:"models"`
-	Headers map[string]string `yaml:"headers"` // custom request headers forwarded to upstream
+	Name       string            `yaml:"name"`
+	APIKey     string            `yaml:"api_key"`
+	BaseURL    string            `yaml:"base_url"`
+	Format     string            `yaml:"format"` // "openai", "claude", "gemini"
+	Models     []string          `yaml:"models"`
+	Headers    map[string]string `yaml:"headers"` // custom request headers forwarded to upstream
+	Passthrough string          `yaml:"passthrough"` // "auto", "always", "never"
 }
 
 type APIKeyConfig struct {
@@ -81,6 +83,13 @@ type HealthCheckConfig struct {
 	Timeout            string `yaml:"timeout"`             // request timeout, e.g. "5s"
 	UnhealthyThreshold int    `yaml:"unhealthy_threshold"` // consecutive failures to mark unhealthy
 	HealthyThreshold   int    `yaml:"healthy_threshold"`   // consecutive successes to mark healthy
+}
+
+type CircuitBreakerConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	FailThreshold int    `yaml:"fail_threshold"` // consecutive failures to trip, default 5
+	Timeout       string `yaml:"timeout"`        // how long to stay open, e.g. "30s"
+	HalfOpenMax   int    `yaml:"half_open_max"`  // requests allowed in half-open state, default 1
 }
 
 func Load(path string) (*Config, error) {

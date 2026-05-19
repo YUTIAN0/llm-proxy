@@ -42,6 +42,9 @@ func (a *OpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, requestB
 	if info.UpstreamModel != info.OriginModel {
 		req.Model = info.UpstreamModel
 	}
+	if info.ThinkingLevel != "" && req.ReasoningEffort == "" {
+		req.ReasoningEffort = info.ThinkingLevel
+	}
 	return req, nil
 }
 

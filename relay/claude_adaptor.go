@@ -126,6 +126,8 @@ func (a *ClaudeToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 		if effort := a.resolveReasoningEffort(thinking, model); effort != "" {
 			result.ReasoningEffort = effort
 		}
+	} else if info.ThinkingLevel != "" {
+		result.ReasoningEffort = info.ThinkingLevel
 	}
 
 	return result, nil
