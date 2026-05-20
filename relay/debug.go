@@ -2,21 +2,21 @@ package relay
 
 import (
 	"fmt"
-	"log"
-	"os"
 	"strings"
 	"time"
+
+	"github.com/llm-proxy/logger"
 )
 
-var debugLogger = log.New(os.Stderr, "[llm-proxy-debug] ", log.LstdFlags|log.Lmicroseconds)
+var debugLogger = logger.Logger{}
 
 func isDebugEnabled() bool {
-	return os.Getenv("LLM_PROXY_DEBUG") != ""
+	return logger.IsDebug()
 }
 
 func debugLog(format string, v ...any) {
 	if isDebugEnabled() {
-		debugLogger.Printf(format, v...)
+		logger.Debug(fmt.Sprintf(format, v...))
 	}
 }
 
@@ -26,11 +26,17 @@ func logClientSSE(event string, data []byte) {
 		if len(debugData) > 500 {
 			debugData = debugData[:500] + "..."
 		}
-		debugLog("[CLIENT SSE] event=%s, data=%s", event, debugData)
+		logger.Debug("client SSE event",
+			logger.Fields{"event": event, "data": debugData})
 	}
 }
 
 func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration time.Duration, err error) {
+	// Calculate first token latency if recorded
+	if info.FirstTokenRecorded && !info.FirstTokenTime.IsZero() {
+		info.FirstTokenLatency = info.FirstTokenTime.Sub(info.StartTime)
+	}
+
 	var clientFormat, upstreamFormat string
 	switch info.Format {
 	case "claude":
@@ -44,11 +50,9 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 		upstreamFormat = "OpenAI Compatible"
 	}
 
-	apiKeyTag := ""
-	if info.ClientAPIKeyName != "" {
-		apiKeyTag = "api_key:" + info.ClientAPIKeyName
-	} else if info.ClientAPIKey != "" {
-		apiKeyTag = "api_key:" + info.ClientAPIKey
+	apiKeyTag := info.ClientAPIKeyName
+	if apiKeyTag == "" {
+		apiKeyTag = info.ClientAPIKey
 	}
 
 	modelTag := info.OriginModel
@@ -56,26 +60,59 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 		modelTag = info.OriginModel + "->" + info.UpstreamModel
 	}
 
-	streamTag := ""
+	fields := logger.Fields{
+		"format":    fmt.Sprintf("%s->%s", clientFormat, upstreamFormat),
+		"channel":   info.ChannelName,
+		"model":     modelTag,
+		"status":    statusCode,
+		"in_tokens": info.InputTokens,
+		"out_tokens": info.OutputTokens,
+		"duration":  duration,
+		"api_key":   apiKeyTag,
+	}
+
 	if info.IsStream {
-		streamTag = "[stream]"
+		fields["stream"] = true
 	}
 
-	errTag := ""
+	if info.FirstTokenLatency > 0 {
+		fields["first_token_ms"] = info.FirstTokenLatency.Milliseconds()
+	}
+
 	if err != nil {
-		errTag = " error:" + err.Error()
+		fields["error"] = err.Error()
 	}
 
-	msg := fmt.Sprintf("[relay] %s->%s %s | ch:%s | model:%s | status:%d | tokens:in=%d out=%d | dur:%v",
-		clientFormat, upstreamFormat, streamTag, info.ChannelName, modelTag, statusCode,
-		info.InputTokens, info.OutputTokens, duration)
-	if apiKeyTag != "" {
-		msg += " | " + apiKeyTag
+	rl := logger.Request(info.RequestID)
+	rl.Info("relay request", fields)
+
+	// Also write audit log
+	if globalCfg != nil && globalCfg.Log.AuditFile != "" {
+		writeAuditLog(info, statusCode, duration, err)
 	}
-	if errTag != "" {
-		msg += errTag
+}
+
+func writeAuditLog(info *RelayInfo, statusCode int, duration time.Duration, err error) {
+	entry := logger.AuditEntry{
+		RequestID:    info.RequestID,
+		Timestamp:    time.Now().Format(time.RFC3339),
+		APIKeyName:   info.ClientAPIKeyName,
+		ChannelName:  info.ChannelName,
+		Model:        info.OriginModel,
+		InTokens:     info.InputTokens,
+		OutTokens:    info.OutputTokens,
+		Duration:     duration.Milliseconds(),
+		FirstTokenMS: 0,
+		IsStream:     info.IsStream,
+		StatusCode:   statusCode,
 	}
-	log.Print(msg)
+	if info.FirstTokenLatency > 0 {
+		entry.FirstTokenMS = info.FirstTokenLatency.Milliseconds()
+	}
+	if err != nil {
+		entry.Error = err.Error()
+	}
+	logger.WriteAudit(entry, globalCfg.Log.AuditFile)
 }
 
 // extractModelFromPath extracts model name from Gemini-style URL paths.

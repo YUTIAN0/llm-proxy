@@ -1,0 +1,275 @@
+package logger
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Level represents log level
+type Level int
+
+const (
+	LevelDebug Level = iota
+	LevelInfo
+	LevelWarn
+	LevelError
+)
+
+func (l Level) String() string {
+	switch l {
+	case LevelDebug:
+		return "DEBUG"
+	case LevelInfo:
+		return "INFO"
+	case LevelWarn:
+		return "WARN"
+	case LevelError:
+		return "ERROR"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+func parseLevel(s string) Level {
+	switch strings.ToLower(s) {
+	case "debug":
+		return LevelDebug
+	case "info":
+		return LevelInfo
+	case "warn":
+		return LevelWarn
+	case "error":
+		return LevelError
+	default:
+		return LevelInfo
+	}
+}
+
+// Fields is a convenience type for structured log fields
+type Fields map[string]any
+
+// Config holds logger configuration
+type Config struct {
+	Level  string `yaml:"level"`
+	File   string `yaml:"file"`
+	MaxSize string `yaml:"max_size"`
+	MaxFiles int   `yaml:"max_files"`
+	AuditFile string `yaml:"audit_file"`
+	Format string `yaml:"format"`
+}
+
+// Logger is the core logger
+type Logger struct {
+	level  Level
+	writer io.Writer
+	format string // "text" or "json"
+	mu     sync.Mutex
+}
+
+// global logger instance
+var global *Logger
+
+// ParseSize parses a size string like "100MB" to bytes
+func ParseSize(s string) (int64, error) {
+	if s == "" {
+		return 100 * 1024 * 1024, nil // default 100MB
+	}
+	var val int64
+	var unit string
+	n, err := fmt.Sscanf(s, "%d%s", &val, &unit)
+	if err != nil && n == 1 {
+		// Just number, no unit
+		return val, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	switch strings.ToUpper(unit) {
+	case "KB":
+		return val * 1024, nil
+	case "MB":
+		return val * 1024 * 1024, nil
+	case "GB":
+		return val * 1024 * 1024 * 1024, nil
+	default:
+		return val, nil
+	}
+}
+
+func initDefault() {
+	if global == nil {
+		global = &Logger{
+			level:  LevelInfo,
+			writer: os.Stdout,
+			format: "text",
+		}
+	}
+}
+
+// Init initializes the global logger
+func Init(cfg Config) error {
+	if cfg.File == "" && cfg.AuditFile == "" {
+		// No file output, just use stdout
+		initDefault()
+		return nil
+	}
+
+	var writers []io.Writer
+	writers = append(writers, os.Stdout)
+
+	if cfg.File != "" {
+		maxSize, err := ParseSize(cfg.MaxSize)
+		if err != nil {
+			return err
+		}
+		rotator, err := NewRotator(cfg.File, maxSize, cfg.MaxFiles)
+		if err != nil {
+			return err
+		}
+		writers = append(writers, rotator)
+	}
+
+	global = &Logger{
+		level:  parseLevel(cfg.Level),
+		writer: io.MultiWriter(writers...),
+		format: cfg.Format,
+	}
+
+	// Set Go's standard logger to use the same writer so existing log calls still work
+	log.SetOutput(global.writer)
+	log.SetFlags(0)
+
+	return nil
+}
+
+// log is the core logging function
+func (l *Logger) log(level Level, msg string, fields Fields) {
+	if level < l.level {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ts := time.Now().Format("2006/01/02 15:04:05.000")
+
+	if l.format == "json" {
+		entry := map[string]any{
+			"level":   level.String(),
+			"time":    ts,
+			"message": msg,
+		}
+		for k, v := range fields {
+			entry[k] = v
+		}
+		b, _ := json.Marshal(entry)
+		fmt.Fprintln(l.writer, string(b))
+		return
+	}
+
+	// Text format
+	var parts []string
+	parts = append(parts, fmt.Sprintf("[%s] %s", level.String(), msg))
+	for k, v := range fields {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+	}
+	fmt.Fprintln(l.writer, strings.Join(parts, " | "))
+}
+
+// Info logs at INFO level
+func Info(msg string, fields ...Fields) {
+	initDefault()
+	global.log(LevelInfo, msg, mergeFields(fields))
+}
+
+// Warn logs at WARN level
+func Warn(msg string, fields ...Fields) {
+	initDefault()
+	global.log(LevelWarn, msg, mergeFields(fields))
+}
+
+// Error logs at ERROR level
+func Error(msg string, fields ...Fields) {
+	initDefault()
+	global.log(LevelError, msg, mergeFields(fields))
+}
+
+// Debug logs at DEBUG level
+func Debug(msg string, fields ...Fields) {
+	initDefault()
+	global.log(LevelDebug, msg, mergeFields(fields))
+}
+
+// IsDebug returns true if debug logging is enabled
+func IsDebug() bool {
+	initDefault()
+	return global.level <= LevelDebug
+}
+
+// mergeFields merges multiple Fields into one
+func mergeFields(fields []Fields) Fields {
+	if len(fields) == 0 {
+		return nil
+	}
+	if len(fields) == 1 {
+		return fields[0]
+	}
+	merged := make(Fields)
+	for _, f := range fields {
+		for k, v := range f {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+// Request returns a RequestLogger that always includes the request ID
+func Request(reqID string) *RequestLogger {
+	initDefault()
+	return &RequestLogger{parent: global, reqID: reqID}
+}
+
+// RequestLogger is a logger that always includes request ID
+type RequestLogger struct {
+	parent *Logger
+	reqID  string
+}
+
+func (rl *RequestLogger) log(level Level, msg string, fields Fields) {
+	if level < rl.parent.level {
+		return
+	}
+
+	if fields == nil {
+		fields = make(Fields)
+	}
+	fields["request_id"] = rl.reqID
+
+	rl.parent.log(level, msg, fields)
+}
+
+// Info logs at INFO level
+func (rl *RequestLogger) Info(msg string, fields ...Fields) {
+	rl.log(LevelInfo, msg, mergeFields(fields))
+}
+
+// Warn logs at WARN level
+func (rl *RequestLogger) Warn(msg string, fields ...Fields) {
+	rl.log(LevelWarn, msg, mergeFields(fields))
+}
+
+// Error logs at ERROR level
+func (rl *RequestLogger) Error(msg string, fields ...Fields) {
+	rl.log(LevelError, msg, mergeFields(fields))
+}
+
+// Debug logs at DEBUG level
+func (rl *RequestLogger) Debug(msg string, fields ...Fields) {
+	rl.log(LevelDebug, msg, mergeFields(fields))
+}

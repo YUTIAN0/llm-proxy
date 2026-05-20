@@ -145,6 +145,10 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 		if err != nil {
 			return false
 		}
+		if !info.FirstTokenRecorded {
+			info.FirstTokenTime = time.Now()
+			info.FirstTokenRecorded = true
+		}
 		if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", b); err != nil {
 			return false
 		}

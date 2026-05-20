@@ -19,6 +19,15 @@
 - **自动重试/故障转移**: 上游渠道失败时自动切换其他健康渠道
 - **参数覆盖**: 转发前修改请求字段（set/delete/prepend/append）
 - **渠道健康检查**: 后台定期探测渠道健康状态，支持 `/health/channels` 接口
+- **熔断器**: 渠道级熔断器，避免级联失败
+- **通透控制**: 渠道级通透模式（`auto`、`always`、`never`）
+- **思考后缀**: 自动处理 `-thinking` / `-nothinking` 模型后缀
+- **Gemini CLI 支持**: 完整支持 Gemini API（`/v1beta/models/{model}:generateContent`）
+- **结构化日志**: 基于级别的日志（DEBUG/INFO/WARN/ERROR），支持请求 ID 追踪
+- **首字延迟**: 跟踪流式请求的首字延迟
+- **审计日志**: 可选的 JSONL 审计日志
+- **使用报告**: HTTP 端点生成使用情况报告（文本/JSON）
+- **日志轮转**: 基于文件的日志轮转，支持大小和保留策略
 
 ## 快速开始
 
@@ -100,6 +109,22 @@ health_check:
   timeout: "5s"
   unhealthy_threshold: 3
   healthy_threshold: 1
+
+# 熔断器
+circuit_breaker:
+  enabled: true
+  fail_threshold: 5
+  timeout: "30s"
+  half_open_max: 1
+
+# 结构化日志
+log:
+  level: "info"           # "debug"、"info"、"warn"、"error"
+  file: "logs/llm-proxy.log"  # 留空表示仅输出到控制台
+  max_size: "100MB"       # 文件最大大小，超过后轮转
+  max_files: 3            # 保留的轮转文件数量
+  audit_file: "logs/audit.jsonl"  # JSONL 消费审计日志，留空表示禁用
+  format: "text"          # "text" 或 "json"
 ```
 
 ### 配置字段说明
@@ -132,6 +157,16 @@ health_check:
 | `health_check.timeout` | 单次请求超时（如 `"5s"`） |
 | `health_check.unhealthy_threshold` | 连续失败次数标记为不健康 |
 | `health_check.healthy_threshold` | 连续成功次数标记为健康 |
+| `circuit_breaker.enabled` | 启用熔断器 |
+| `circuit_breaker.fail_threshold` | 连续失败多少次触发熔断（默认 5） |
+| `circuit_breaker.timeout` | 熔断持续时间（如 `"30s"`） |
+| `circuit_breaker.half_open_max` | 半开状态允许的请求数（默认 1） |
+| `log.level` | 日志级别：`"debug"`、`"info"`、`"warn"`、`"error"` |
+| `log.file` | 日志文件路径，留空表示仅输出到控制台 |
+| `log.max_size` | 日志文件最大大小，超过后轮转（如 `"100MB"`） |
+| `log.max_files` | 保留的轮转文件数量 |
+| `log.audit_file` | JSONL 消费审计日志文件，留空表示禁用 |
+| `log.format` | 日志格式：`"text"` 或 `"json"` |
 
 ## API 使用
 
@@ -312,6 +347,123 @@ curl http://localhost:8080/health/channels
 ```
 
 健康状态可选值：`healthy`（健康）、`unhealthy`（不健康）、`unknown`（未知）。
+
+## 熔断器
+
+渠道级熔断器，避免上游持续不可用时的级联故障。
+
+```yaml
+circuit_breaker:
+  enabled: true
+  fail_threshold: 5     # 连续失败 5 次后触发
+  timeout: "30s"        # 熔断持续 30 秒，再进入半开状态
+  half_open_max: 1      # 半开状态下允许 1 个请求试探
+```
+
+状态转换：`closed`（正常） → `open`（熔断） → `half-open`（试探） → `closed`（恢复）。
+
+## 日志系统
+
+### 结构化日志
+
+```yaml
+log:
+  level: "info"                # "debug"、"info"、"warn"、"error"
+  file: "logs/llm-proxy.log"  # 日志文件，留空表示仅输出到控制台
+  max_size: "100MB"           # 文件最大大小，超过后轮转
+  max_files: 3                # 保留的轮转文件数量
+  format: "text"              # "text" 或 "json"
+```
+
+设置环境变量 `LLM_PROXY_DEBUG` 可强制开启调试日志，忽略配置中的日志级别。
+
+### 审计日志
+
+每个请求可选记录到 JSONL 格式的审计文件，用于消费分析：
+
+```yaml
+log:
+  audit_file: "logs/audit.jsonl"  # 留空表示禁用
+```
+
+每行是一个 JSON 对象，包含字段：`request_id`、`api_key`、`channel`、`model`、`in_tokens`、`out_tokens`、`duration_ms`、`first_token_ms`、`is_stream`、`status_code`、`error`。
+
+### 使用情况报告
+
+从审计日志生成使用报告：
+
+```bash
+# 完整报告（文本格式）
+curl http://localhost:8080/usage
+
+# JSON 格式报告
+curl http://localhost:8080/usage?format=json
+
+# 按 API Key 查询
+curl http://localhost:8080/usage/claude-user
+
+# 按 API Key 查询（JSON 格式）
+curl http://localhost:8080/usage/claude-user?format=json
+```
+
+输出示例：
+
+```
+=== 使用情况报告 (生成于 2026-05-20 01:20:00) ===
+总请求数: 100
+总 Token 数: 输入=5000 输出=15000
+错误数: 2
+平均延迟: 1200ms
+
+=== 按 API Key ===
+API Key             |   请求 | 输入 Token | 输出 Token | 错误
+--------------------+--------+------------+------------+------
+claude-user         |     60 |       3000 |       9000 |     1
+openai-user         |     40 |       2000 |       6000 |     1
+
+=== 按模型 ===
+模型                 |   请求 | 输入 Token | 输出 Token | 错误
+---------------------+--------+------------+------------+------
+gpt-4o               |     50 |       2500 |       7500 |     1
+claude-sonnet-4-6    |     30 |       1500 |       4500 |     0
+gpt-3.5-turbo        |     20 |       1000 |       3000 |     1
+
+=== 按渠道 ===
+渠道               |   请求 | 输入 Token | 输出 Token | 错误
+--------------------+--------+------------+------------+-------
+minimax              |     70 |       3500 |      10500 |     1
+backup               |     30 |       1500 |       4500 |     1
+
+=== 按小时 ===
+时间                 |   请求 | 输入 Token | 输出 Token
+---------------------+--------+------------+------------
+2026-05-20 00:00     |     30 |       1500 |       4500
+2026-05-20 01:00     |     70 |       3500 |      10500
+```
+
+### 日志格式
+
+请求日志包含唯一请求 ID 和首字延迟：
+
+```
+[INFO] relay request | request_id=62600bcfb0c38254de9c03e9db2c575f | channel=minimax | model=claude-sonnet-4-6→Qwen3-32B | status=200 | in_tokens=13 | out_tokens=135 | duration=1.002s | api_key=claude-user
+```
+
+错误日志包含结构化错误码：
+
+```
+[ERROR] upstream error | request_id=... | status=503 | code=RELAY-001 | error=connection refused
+```
+
+### 错误码
+
+| 错误码 | 模块 | 说明 |
+|--------|------|------|
+| `RELAY-001` | 转发 | 上游错误 |
+| `RELAY-002` | 转发 | 重试耗尽 |
+| `RELAY-003` | 转发 | 流式错误 |
+| `CB-001` | 熔断器 | 熔断器已打开 |
+| `HEALTH-001` | 健康检查 | 渠道不健康 |
 
 ## 构建
 

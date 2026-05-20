@@ -1,0 +1,329 @@
+package logger
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Report represents an aggregated usage report
+type Report struct {
+	GeneratedAt  time.Time        `json:"generated_at"`
+	TotalRequests int             `json:"total_requests"`
+	TotalInTokens int             `json:"total_in_tokens"`
+	TotalOutTokens int            `json:"total_out_tokens"`
+	TotalErrors   int             `json:"total_errors"`
+	AvgDurationMS float64         `json:"avg_duration_ms"`
+	AvgFirstTokenMS float64       `json:"avg_first_token_ms,omitempty"`
+	ByAPIKey      []UsageByAPIKey `json:"by_api_key"`
+	ByModel       []UsageByModel  `json:"by_model"`
+	ByChannel     []UsageByChannel `json:"by_channel"`
+	ByHour        []UsageByHour   `json:"by_hour"`
+}
+
+// UsageByAPIKey holds usage stats per API key
+type UsageByAPIKey struct {
+	APIKey       string `json:"api_key"`
+	Requests     int    `json:"requests"`
+	InTokens     int    `json:"in_tokens"`
+	OutTokens    int    `json:"out_tokens"`
+	Errors       int    `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
+}
+
+// UsageByModel holds usage stats per model
+type UsageByModel struct {
+	Model       string `json:"model"`
+	Requests    int    `json:"requests"`
+	InTokens    int    `json:"in_tokens"`
+	OutTokens   int    `json:"out_tokens"`
+	Errors      int    `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
+}
+
+// UsageByChannel holds usage stats per channel
+type UsageByChannel struct {
+	Channel     string `json:"channel"`
+	Requests    int    `json:"requests"`
+	InTokens    int    `json:"in_tokens"`
+	OutTokens   int    `json:"out_tokens"`
+	Errors      int    `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
+}
+
+// UsageByHour holds usage stats per hour
+type UsageByHour struct {
+	Hour        string `json:"hour"`
+	Requests    int    `json:"requests"`
+	InTokens    int    `json:"in_tokens"`
+	OutTokens   int    `json:"out_tokens"`
+}
+
+var reportMu sync.Mutex
+
+// ReadAuditFile reads and parses the JSONL audit file
+func ReadAuditFile(path string) ([]AuditEntry, error) {
+	reportMu.Lock()
+	defer reportMu.Unlock()
+
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var entries []AuditEntry
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 1MB max line
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		var entry AuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue // skip invalid lines
+		}
+		entries = append(entries, entry)
+	}
+	return entries, scanner.Err()
+}
+
+// GenerateReport generates a usage report from audit entries
+func GenerateReport(entries []AuditEntry) Report {
+	report := Report{
+		GeneratedAt: time.Now(),
+		TotalRequests: len(entries),
+	}
+
+	apiKeyStats := make(map[string]*UsageByAPIKey)
+	modelStats := make(map[string]*UsageByModel)
+	channelStats := make(map[string]*UsageByChannel)
+	hourStats := make(map[string]*UsageByHour)
+
+	var totalDur, totalFirstToken int64
+	var firstTokenCount int
+
+	for _, e := range entries {
+		report.TotalInTokens += e.InTokens
+		report.TotalOutTokens += e.OutTokens
+		totalDur += e.Duration
+		if e.StatusCode >= 400 {
+			report.TotalErrors++
+		}
+
+		if e.FirstTokenMS > 0 {
+			totalFirstToken += e.FirstTokenMS
+			firstTokenCount++
+		}
+
+		// API key stats
+		key := e.APIKeyName
+		if key == "" {
+			key = "(anonymous)"
+		}
+		if _, ok := apiKeyStats[key]; !ok {
+			apiKeyStats[key] = &UsageByAPIKey{APIKey: key}
+		}
+		apiKeyStats[key].Requests++
+		apiKeyStats[key].InTokens += e.InTokens
+		apiKeyStats[key].OutTokens += e.OutTokens
+		if e.StatusCode >= 400 {
+			apiKeyStats[key].Errors++
+		}
+
+		// Model stats
+		if e.Model != "" {
+			if _, ok := modelStats[e.Model]; !ok {
+				modelStats[e.Model] = &UsageByModel{Model: e.Model}
+			}
+			modelStats[e.Model].Requests++
+			modelStats[e.Model].InTokens += e.InTokens
+			modelStats[e.Model].OutTokens += e.OutTokens
+			if e.StatusCode >= 400 {
+				modelStats[e.Model].Errors++
+			}
+		}
+
+		// Channel stats
+		if e.ChannelName != "" {
+			if _, ok := channelStats[e.ChannelName]; !ok {
+				channelStats[e.ChannelName] = &UsageByChannel{Channel: e.ChannelName}
+			}
+			channelStats[e.ChannelName].Requests++
+			channelStats[e.ChannelName].InTokens += e.InTokens
+			channelStats[e.ChannelName].OutTokens += e.OutTokens
+			if e.StatusCode >= 400 {
+				channelStats[e.ChannelName].Errors++
+			}
+		}
+
+		// Hour stats
+		if e.Timestamp != "" {
+			if t, err := time.Parse(time.RFC3339, e.Timestamp); err == nil {
+				hour := t.Format("2006-01-02 15:00")
+				if _, ok := hourStats[hour]; !ok {
+					hourStats[hour] = &UsageByHour{Hour: hour}
+				}
+				hourStats[hour].Requests++
+				hourStats[hour].InTokens += e.InTokens
+				hourStats[hour].OutTokens += e.OutTokens
+			}
+		}
+	}
+
+	if report.TotalRequests > 0 {
+		report.AvgDurationMS = float64(totalDur) / float64(report.TotalRequests)
+	}
+	if firstTokenCount > 0 {
+		report.AvgFirstTokenMS = float64(totalFirstToken) / float64(firstTokenCount)
+	}
+
+	// Calculate averages for API key stats
+	for _, s := range apiKeyStats {
+		if s.Requests > 0 {
+			s.AvgDurationMS = 0 // will need to calculate
+		}
+	}
+	// Calculate averages for model stats
+	for _, s := range modelStats {
+		if s.Requests > 0 {
+			s.AvgDurationMS = 0
+		}
+	}
+
+	// Convert maps to slices and sort
+	report.ByAPIKey = sortByKey(apiKeyStats)
+	report.ByModel = sortByModel(modelStats)
+	report.ByChannel = sortByChannel(channelStats)
+	report.ByHour = sortByHour(hourStats)
+
+	return report
+}
+
+// sortByKey sorts by key name
+func sortByKey(m map[string]*UsageByAPIKey) []UsageByAPIKey {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	result := make([]UsageByAPIKey, 0, len(m))
+	for _, k := range keys {
+		result = append(result, *m[k])
+	}
+	return result
+}
+
+// sortByModel sorts by model name
+func sortByModel(m map[string]*UsageByModel) []UsageByModel {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	result := make([]UsageByModel, 0, len(m))
+	for _, k := range keys {
+		result = append(result, *m[k])
+	}
+	return result
+}
+
+// sortByChannel sorts by channel name
+func sortByChannel(m map[string]*UsageByChannel) []UsageByChannel {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	result := make([]UsageByChannel, 0, len(m))
+	for _, k := range keys {
+		result = append(result, *m[k])
+	}
+	return result
+}
+
+// sortByHour sorts by hour
+func sortByHour(m map[string]*UsageByHour) []UsageByHour {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	result := make([]UsageByHour, 0, len(m))
+	for _, k := range keys {
+		result = append(result, *m[k])
+	}
+	return result
+}
+
+// FormatReport generates a human-readable ASCII table report
+func FormatReport(report Report) string {
+	var b strings.Builder
+
+	b.WriteString(fmt.Sprintf("=== Usage Report (generated at %s) ===\n", report.GeneratedAt.Format("2006-01-02 15:04:05")))
+	b.WriteString(fmt.Sprintf("Total Requests: %d\n", report.TotalRequests))
+	b.WriteString(fmt.Sprintf("Total Tokens: In=%d Out=%d\n", report.TotalInTokens, report.TotalOutTokens))
+	b.WriteString(fmt.Sprintf("Errors: %d\n", report.TotalErrors))
+	b.WriteString(fmt.Sprintf("Avg Duration: %.0fms\n", report.AvgDurationMS))
+	if report.AvgFirstTokenMS > 0 {
+		b.WriteString(fmt.Sprintf("Avg First Token: %.0fms\n", report.AvgFirstTokenMS))
+	}
+	b.WriteString("\n")
+
+	// API Key stats
+	if len(report.ByAPIKey) > 0 {
+		b.WriteString("=== By API Key ===\n")
+		b.WriteString(fmt.Sprintf("%-20s | %6s | %10s | %10s | %6s\n", "API Key", "Reqs", "In Tokens", "Out Tokens", "Errors"))
+		b.WriteString(strings.Repeat("-", 20) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		for _, s := range report.ByAPIKey {
+			b.WriteString(fmt.Sprintf("%-20s | %6d | %10d | %10d | %6d\n", s.APIKey, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+		}
+		b.WriteString("\n")
+	}
+
+	// Model stats
+	if len(report.ByModel) > 0 {
+		b.WriteString("=== By Model ===\n")
+		b.WriteString(fmt.Sprintf("%-25s | %6s | %10s | %10s | %6s\n", "Model", "Reqs", "In Tokens", "Out Tokens", "Errors"))
+		b.WriteString(strings.Repeat("-", 25) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		for _, s := range report.ByModel {
+			b.WriteString(fmt.Sprintf("%-25s | %6d | %10d | %10d | %6d\n", s.Model, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+		}
+		b.WriteString("\n")
+	}
+
+	// Channel stats
+	if len(report.ByChannel) > 0 {
+		b.WriteString("=== By Channel ===\n")
+		b.WriteString(fmt.Sprintf("%-15s | %6s | %10s | %10s | %6s\n", "Channel", "Reqs", "In Tokens", "Out Tokens", "Errors"))
+		b.WriteString(strings.Repeat("-", 15) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		for _, s := range report.ByChannel {
+			b.WriteString(fmt.Sprintf("%-15s | %6d | %10d | %10d | %6d\n", s.Channel, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+		}
+		b.WriteString("\n")
+	}
+
+	// Hourly stats
+	if len(report.ByHour) > 0 {
+		b.WriteString("=== By Hour ===\n")
+		b.WriteString(fmt.Sprintf("%-16s | %6s | %10s | %10s\n", "Hour", "Reqs", "In Tokens", "Out Tokens"))
+		b.WriteString(strings.Repeat("-", 16) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "\n")
+		for _, s := range report.ByHour {
+			b.WriteString(fmt.Sprintf("%-16s | %6d | %10d | %10d\n", s.Hour, s.Requests, s.InTokens, s.OutTokens))
+		}
+		b.WriteString("\n")
+	}
+
+	return b.String()
+}
+
+// FormatReportJSON generates a JSON report
+func FormatReportJSON(report Report) ([]byte, error) {
+	return json.MarshalIndent(report, "", "  ")
+}

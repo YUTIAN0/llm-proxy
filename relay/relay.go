@@ -2,10 +2,10 @@ package relay
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +14,7 @@ import (
 	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/config"
 	"github.com/llm-proxy/dto"
+	"github.com/llm-proxy/logger"
 	"github.com/llm-proxy/proxy"
 	"github.com/llm-proxy/relay/constant"
 	"github.com/llm-proxy/service"
@@ -23,6 +24,13 @@ var globalCfg *config.Config
 
 func SetConfig(cfg *config.Config) {
 	globalCfg = cfg
+}
+
+// generateRequestID creates a random hex ID for request tracing
+func generateRequestID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%x", b)
 }
 
 // getRequestTimeout returns the configured upstream request timeout.
@@ -40,12 +48,15 @@ func getRequestTimeout() time.Duration {
 
 func RelayHandler(c *gin.Context) {
 	startTime := time.Now()
+	requestID := generateRequestID()
 
 	path := c.Request.URL.Path
 	mode := constant.Path2RelayMode(path)
 	info := &RelayInfo{
-		Mode:     mode,
-		IsStream: c.GetHeader("Accept") == "text/event-stream" || c.GetHeader("Accept") == "text/event-stream, */*",
+		Mode:      mode,
+		IsStream:  c.GetHeader("Accept") == "text/event-stream" || c.GetHeader("Accept") == "text/event-stream, */*",
+		RequestID: requestID,
+		StartTime: startTime,
 	}
 
 	body, _ := io.ReadAll(c.Request.Body)
@@ -175,13 +186,15 @@ func RelayHandler(c *gin.Context) {
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			log.Printf("[relay] retry attempt %d/%d, channel=%s", attempt+1, maxAttempts, retryChannels[attempt].Name)
+			logger.Request(info.RequestID).Warn("retry attempt",
+				logger.Fields{"attempt": attempt + 1, "max_attempts": maxAttempts, "channel": retryChannels[attempt].Name})
 		}
 
 		// Check circuit breaker
 		cb := getChannelCircuitBreaker(retryChannels[attempt].Name)
 		if cb != nil && !cb.Allow() {
-			log.Printf("[circuit-breaker] channel %s is open, skipping", retryChannels[attempt].Name)
+			logger.Request(info.RequestID).Warn("circuit breaker open",
+				logger.Fields{"channel": retryChannels[attempt].Name, "code": logger.CodeCBOpen})
 			lastErr = fmt.Errorf("circuit breaker open for channel %s", retryChannels[attempt].Name)
 			continue
 		}
@@ -258,7 +271,8 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 	err := doResponsesPassthrough(c, info, body, ch, model)
 	if err == nil {
 		markResponsesSupport(ch.Name, upstreamModel, true)
-		log.Printf("[responses] model %s on channel %s supports native Responses API", upstreamModel, ch.Name)
+		logger.Request(info.RequestID).Info("model supports native Responses API",
+			logger.Fields{"model": upstreamModel, "channel": ch.Name})
 		return nil
 	}
 
@@ -270,7 +284,8 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 
 	// Upstream doesn't support Responses — mark and fall back to conversion
 	markResponsesSupport(ch.Name, upstreamModel, false)
-	log.Printf("[responses] model %s on channel %s does not support Responses API, using conversion", upstreamModel, ch.Name)
+	logger.Request(info.RequestID).Info("model does not support Responses API, using conversion",
+		logger.Fields{"model": upstreamModel, "channel": ch.Name})
 	if ch.Format == "claude" {
 		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, &ResponsesToClaudeAdaptor{}, model, startTime)
 	}
@@ -408,7 +423,8 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 	err := doCompactPassthrough(c, info, body, ch, model)
 	if err == nil {
 		markCompactSupport(ch.Name, upstreamModel, true)
-		log.Printf("[compact] model %s on channel %s supports native compact endpoint", upstreamModel, ch.Name)
+		logger.Request(info.RequestID).Info("model supports native compact endpoint",
+			logger.Fields{"model": upstreamModel, "channel": ch.Name})
 		return nil
 	}
 
@@ -417,7 +433,8 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 	// and upstream support varies. Any HTTP error (not just 400/404/405) should trigger conversion.
 	if info.LastUpstreamStatusCode >= 400 {
 		markCompactSupport(ch.Name, upstreamModel, false)
-		log.Printf("[compact] model %s on channel %s returned %d, using conversion", upstreamModel, ch.Name, info.LastUpstreamStatusCode)
+		logger.Request(info.RequestID).Info("model does not support compact endpoint, using conversion",
+			logger.Fields{"model": upstreamModel, "channel": ch.Name, "status": info.LastUpstreamStatusCode})
 		return doCompactConversion(c, info, body, ch, model)
 	}
 
@@ -552,7 +569,8 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	// Check for retry trigger
 	if shouldRetry(httpResp) {
 		respBody, _ := io.ReadAll(httpResp.Body)
-		log.Printf("[compact] retry trigger: status=%d body=%s", httpResp.StatusCode, truncateStr(string(respBody), 200))
+		logger.Request(info.RequestID).Warn("compact retry trigger",
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(respBody), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -717,7 +735,8 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	if shouldRetry(httpResp) {
 		body, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
-		log.Printf("[relay] retry trigger: status=%d body=%s", httpResp.StatusCode, truncateStr(string(body), 200))
+		logger.Request(info.RequestID).Warn("relay retry trigger",
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(body), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -727,7 +746,8 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		errMsg := truncateStr(string(bodyBytes), 500)
-		log.Printf("[relay] upstream error: status=%d body=%s", httpResp.StatusCode, errMsg)
+		logger.Request(info.RequestID).Error("upstream error",
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": errMsg})
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": errMsg, "type": "upstream_error"}})
 		return nil
 	}

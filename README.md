@@ -19,6 +19,15 @@ Lightweight LLM API proxy that converts between OpenAI, Claude, and Gemini API f
 - **Automatic retry/failover**: Try other channels on upstream failure (configurable status codes)
 - **Parameter override**: Modify request fields before forwarding (set/delete/prepend/append)
 - **Channel health check**: Background health probing with `GET /health/channels` endpoint
+- **Circuit breaker**: Per-channel circuit breaker to avoid cascading failures
+- **Passthrough control**: Per-channel passthrough mode (`auto`, `always`, `never`)
+- **Thinking suffix**: Automatic `-thinking` / `-nothinking` model suffix handling
+- **Gemini CLI support**: Full Gemini API support (`/v1beta/models/{model}:generateContent`)
+- **Structured logging**: Level-based logging (DEBUG/INFO/WARN/ERROR) with request ID tracking
+- **First token latency**: Track first token time for streaming requests
+- **Audit logging**: Optional JSONL audit log for every request
+- **Usage reports**: HTTP endpoint for usage report generation (text/JSON)
+- **Log rotation**: File-based log rotation with configurable size and retention
 
 ## Quick Start
 
@@ -90,6 +99,22 @@ health_check:
   timeout: "5s"
   unhealthy_threshold: 3
   healthy_threshold: 1
+
+# Circuit breaker
+circuit_breaker:
+  enabled: true
+  fail_threshold: 5
+  timeout: "30s"
+  half_open_max: 1
+
+# Structured logging
+log:
+  level: "info"           # "debug", "info", "warn", "error"
+  file: "logs/llm-proxy.log"  # "" = stdout only
+  max_size: "100MB"       # max file size before rotation
+  max_files: 3            # number of rotated files to keep
+  audit_file: "logs/audit.jsonl"  # JSONL consumption audit, "" = disabled
+  format: "text"          # "text" or "json"
 ```
 
 ### Configuration Reference
@@ -100,6 +125,7 @@ health_check:
 | `server.timeout` | Upstream request timeout (e.g. `"30s"`), 0 or empty = no timeout |
 | `server.verify_ssl` | Verify upstream TLS certificate, default `true`, set `false` to skip |
 | `channels` | Upstream channel list (name, API key, base URL, format, models) |
+| `channels[].passthrough` | Passthrough mode: `"auto"` (default), `"always"`, `"never"` |
 | `default_channel` | Fallback channel when no API key matches |
 | `model_aliases` | Model alias mapping, client uses alias, proxy translates to upstream model |
 | `api_keys[].key` | Client API key |
@@ -122,6 +148,16 @@ health_check:
 | `health_check.timeout` | Request timeout per check (e.g. `"5s"`) |
 | `health_check.unhealthy_threshold` | Consecutive failures to mark unhealthy |
 | `health_check.healthy_threshold` | Consecutive successes to mark healthy |
+| `circuit_breaker.enabled` | Enable circuit breaker |
+| `circuit_breaker.fail_threshold` | Consecutive failures to trip (default 5) |
+| `circuit_breaker.timeout` | How long to stay open (e.g. `"30s"`) |
+| `circuit_breaker.half_open_max` | Requests allowed in half-open state (default 1) |
+| `log.level` | Log level: `"debug"`, `"info"`, `"warn"`, `"error"` |
+| `log.file` | Log file path, empty = stdout only |
+| `log.max_size` | Max file size before rotation (e.g. `"100MB"`) |
+| `log.max_files` | Number of rotated files to keep |
+| `log.audit_file` | JSONL consumption audit file (empty = disabled) |
+| `log.format` | Log format: `"text"` or `"json"` |
 
 ## API
 
@@ -305,6 +341,123 @@ Returns:
 ```
 
 Possible statuses: `healthy`, `unhealthy`, `unknown`.
+
+## Circuit Breaker
+
+Per-channel circuit breaker to avoid cascading failures when an upstream is down.
+
+```yaml
+circuit_breaker:
+  enabled: true
+  fail_threshold: 5     # open after 5 consecutive failures
+  timeout: "30s"        # stay open for 30s, then try half-open
+  half_open_max: 1      # allow 1 request in half-open state
+```
+
+States: `closed` (normal) → `open` (rejecting) → `half-open` (testing) → `closed` (recovered).
+
+## Logging
+
+### Structured Logging
+
+```yaml
+log:
+  level: "info"                # "debug", "info", "warn", "error"
+  file: "logs/llm-proxy.log"  # log file, empty = stdout only
+  max_size: "100MB"           # max file size before rotation
+  max_files: 3                # number of rotated files to keep
+  format: "text"              # "text" or "json"
+```
+
+When `LLM_PROXY_DEBUG` env var is set, debug logging is enabled regardless of config level.
+
+### Audit Logging
+
+Every request is optionally logged to a JSONL audit file for consumption tracking:
+
+```yaml
+log:
+  audit_file: "logs/audit.jsonl"  # empty = disabled
+```
+
+Each line is a JSON object with fields: `request_id`, `api_key`, `channel`, `model`, `in_tokens`, `out_tokens`, `duration_ms`, `first_token_ms`, `is_stream`, `status_code`, `error`.
+
+### Usage Reports
+
+Generate usage reports from audit logs:
+
+```bash
+# Full report (text)
+curl http://localhost:8080/usage
+
+# JSON report
+curl http://localhost:8080/usage?format=json
+
+# Per API key report
+curl http://localhost:8080/usage/claude-user
+
+# Per API key JSON report
+curl http://localhost:8080/usage/claude-user?format=json
+```
+
+Example text output:
+
+```
+=== Usage Report (generated at 2026-05-20 01:20:00) ===
+Total Requests: 100
+Total Tokens: In=5000 Out=15000
+Errors: 2
+Avg Duration: 1200ms
+
+=== By API Key ===
+API Key             |   Reqs | In Tokens  | Out Tokens | Errors
+--------------------+--------+------------+------------+-------
+claude-user         |     60 |       3000 |       9000 |     1
+openai-user         |     40 |       2000 |       6000 |     1
+
+=== By Model ===
+Model                   |   Reqs | In Tokens  | Out Tokens | Errors
+-------------------------+--------+------------+------------+-------
+gpt-4o                   |     50 |       2500 |       7500 |     1
+claude-sonnet-4-6        |     30 |       1500 |       4500 |     0
+gpt-3.5-turbo            |     20 |       1000 |       3000 |     1
+
+=== By Channel ===
+Channel         |   Reqs | In Tokens  | Out Tokens | Errors
+-----------------+--------+------------+------------+-------
+minimax          |     70 |       3500 |      10500 |     1
+backup           |     30 |       1500 |       4500 |     1
+
+=== By Hour ===
+Hour             |   Reqs | In Tokens  | Out Tokens
+-----------------+--------+------------+------------
+2026-05-20 00:00 |     30 |       1500 |       4500
+2026-05-20 01:00 |     70 |       3500 |      10500
+```
+
+### Log Format
+
+Request logs include a unique request ID and first token latency:
+
+```
+[INFO] relay request | request_id=62600bcfb0c38254de9c03e9db2c575f | channel=minimax | model=claude-sonnet-4-6->Qwen3-32B | status=200 | in_tokens=13 | out_tokens=135 | duration=1.002s | api_key=claude-user
+```
+
+Error logs include structured error codes:
+
+```
+[ERROR] upstream error | request_id=... | status=503 | code=RELAY-001 | error=connection refused
+```
+
+### Error Codes
+
+| Code | Module | Description |
+|------|--------|-------------|
+| `RELAY-001` | Relay | Upstream error |
+| `RELAY-002` | Relay | Retry exhausted |
+| `RELAY-003` | Relay | Stream error |
+| `CB-001` | Circuit Breaker | Circuit breaker open |
+| `HEALTH-001` | Health Check | Channel unhealthy |
 
 ## Build
 

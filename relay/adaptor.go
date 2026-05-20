@@ -3,6 +3,7 @@ package relay
 import (
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -37,6 +38,11 @@ type RelayInfo struct {
 	PreCountTokens         int // input tokens counted via tiktoken before sending to upstream
 	LastUpstreamStatusCode int // HTTP status code from last upstream response, used by auto-detect
 	ThinkingLevel          string // "high", "medium", "low", "none", or "" (no suffix)
+	RequestID              string
+	StartTime              time.Time
+	FirstTokenTime         time.Time
+	FirstTokenRecorded     bool
+	FirstTokenLatency      time.Duration
 }
 
 // SSE event structs to maintain correct field order in JSON output.

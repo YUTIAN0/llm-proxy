@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -368,6 +369,10 @@ func (a *GeminiToOpenAIAdaptor) streamGeminiResponse(c *gin.Context, resp *http.
 			if geminiChunk != nil {
 				chunkData, _ := json.Marshal(geminiChunk)
 				c.Writer.WriteString("data: " + string(chunkData) + "\n\n")
+				if !info.FirstTokenRecorded {
+					info.FirstTokenTime = time.Now()
+					info.FirstTokenRecorded = true
+				}
 				flusher.Flush()
 			}
 		}

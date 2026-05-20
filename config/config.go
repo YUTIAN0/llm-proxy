@@ -19,6 +19,7 @@ type Config struct {
 	ParamOverride  []ParamOverrideRule `yaml:"param_override"`
 	HealthCheck    HealthCheckConfig `yaml:"health_check"`
 	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
+	Log            LogConfig       `yaml:"log"`
 }
 
 type ServerConfig struct {
@@ -90,6 +91,15 @@ type CircuitBreakerConfig struct {
 	FailThreshold int    `yaml:"fail_threshold"` // consecutive failures to trip, default 5
 	Timeout       string `yaml:"timeout"`        // how long to stay open, e.g. "30s"
 	HalfOpenMax   int    `yaml:"half_open_max"`  // requests allowed in half-open state, default 1
+}
+
+type LogConfig struct {
+	Level      string `yaml:"level"`       // "debug", "info", "warn", "error"
+	File       string `yaml:"file"`        // "" = stdout only
+	MaxSize    string `yaml:"max_size"`    // e.g. "100MB"
+	MaxFiles   int    `yaml:"max_files"`   // rotation count, default 3
+	AuditFile  string `yaml:"audit_file"`  // JSONL consumption audit, "" = disabled
+	Format     string `yaml:"format"`      // "text" or "json", default "text"
 }
 
 func Load(path string) (*Config, error) {

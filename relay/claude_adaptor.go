@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -544,6 +545,10 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 			}
 
 			a.openaiSseToClaudeWithState(c, sseEvent, state)
+			if !info.FirstTokenRecorded {
+				info.FirstTokenTime = time.Now()
+				info.FirstTokenRecorded = true
+			}
 			flusher.Flush()
 		}
 	}

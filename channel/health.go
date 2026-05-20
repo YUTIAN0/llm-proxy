@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/llm-proxy/config"
+	"github.com/llm-proxy/logger"
 	"github.com/llm-proxy/proxy"
 )
 
@@ -169,6 +170,8 @@ func (hc *HealthChecker) checkChannel(name string) {
 		chHealth.LastCheck = time.Now()
 		chHealth.ResponseTime = elapsed
 		log.Printf("[health] channel=%s status=unhealthy error=%s duration=%v", name, err, elapsed)
+		logger.Error("health check failed",
+			logger.Fields{"code": logger.CodeHealthUnhealthy, "channel": name, "error": err.Error(), "duration": elapsed})
 		return
 	}
 	_, _ = io.ReadAll(resp.Body)
@@ -192,6 +195,8 @@ func (hc *HealthChecker) checkChannel(name string) {
 	chHealth.ResponseTime = elapsed
 	log.Printf("[health] channel=%s status=%s consecutive_ok=%d consecutive_fail=%d duration=%v",
 		name, chHealth.Status, chHealth.ConsecutiveOk, chHealth.ConsecutiveFail, elapsed)
+	logger.Info("health check",
+		logger.Fields{"channel": name, "status": string(chHealth.Status), "consecutive_ok": chHealth.ConsecutiveOk, "consecutive_fail": chHealth.ConsecutiveFail, "duration": elapsed})
 }
 
 // IsHealthy returns true if the channel is healthy or unknown (not yet checked)
