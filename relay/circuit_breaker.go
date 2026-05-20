@@ -171,15 +171,6 @@ func (cb *CircuitBreaker) Reset() {
 	cb.halfOpenUsed = 0
 }
 
-// initCircuitBreakers initializes circuit breakers for all channels.
-func initCircuitBreakers(cfg *config.CircuitBreakerConfig) {
-	if cfg == nil || !cfg.Enabled {
-		return
-	}
-	// Circuit breakers are lazily initialized per channel, so nothing to do here.
-	// The config is stored in globalCfg and retrieved on demand.
-}
-
 // getChannelCircuitBreaker returns the circuit breaker for a channel.
 // If circuit breaker is disabled, returns nil.
 func getChannelCircuitBreaker(channelName string) *CircuitBreaker {

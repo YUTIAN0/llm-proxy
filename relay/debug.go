@@ -8,7 +8,6 @@ import (
 	"github.com/llm-proxy/logger"
 )
 
-var debugLogger = logger.Logger{}
 
 func isDebugEnabled() bool {
 	return logger.IsDebug()
@@ -112,7 +111,7 @@ func writeAuditLog(info *RelayInfo, statusCode int, duration time.Duration, err 
 	if err != nil {
 		entry.Error = err.Error()
 	}
-	logger.WriteAudit(entry, globalCfg.Log.AuditFile)
+	_ = logger.WriteAudit(entry, globalCfg.Log.AuditFile)
 }
 
 // extractModelFromPath extracts model name from Gemini-style URL paths.

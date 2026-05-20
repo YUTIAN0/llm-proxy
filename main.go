@@ -26,7 +26,7 @@ func main() {
 	}
 
 	// Initialize logger
-	logger.Init(logger.Config{
+	err = logger.Init(logger.Config{
 		Level:     cfg.Log.Level,
 		File:      cfg.Log.File,
 		MaxSize:   cfg.Log.MaxSize,
@@ -34,6 +34,9 @@ func main() {
 		AuditFile: cfg.Log.AuditFile,
 		Format:    cfg.Log.Format,
 	})
+	if err != nil {
+		log.Fatalf("failed to init logger: %v", err)
+	}
 
 	channel.Init(cfg)
 	channel.InitStats(cfg.Stats)

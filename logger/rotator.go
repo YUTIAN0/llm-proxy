@@ -89,7 +89,7 @@ func (r *Rotator) rotate() error {
 			src = fmt.Sprintf("%s.%d", r.path, i-1)
 		}
 		dst := fmt.Sprintf("%s.%d", r.path, i)
-		os.Rename(src, dst)
+		_ = os.Rename(src, dst)
 	}
 
 	// Create new file

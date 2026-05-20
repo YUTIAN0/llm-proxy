@@ -496,8 +496,6 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 		},
 	})
 
-	sentStop = true
-
 	// Final [DONE]
 	fmt.Fprintf(c.Writer, "data: [DONE]\n\n")
 	c.Writer.Flush()

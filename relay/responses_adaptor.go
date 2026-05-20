@@ -487,8 +487,6 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 		},
 	})
 
-	sentStop = true
-
 	// Final [DONE]
 	fmt.Fprintf(c.Writer, "data: [DONE]\n\n")
 	c.Writer.Flush()

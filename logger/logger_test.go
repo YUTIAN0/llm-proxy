@@ -6,8 +6,7 @@ import (
 
 func TestLogger_LevelFilter(t *testing.T) {
 	// Test basic level filtering
-	var global *Logger
-	global = &Logger{
+	global := &Logger{
 		level:  LevelInfo,
 		writer: &testWriter{},
 		format: "text",

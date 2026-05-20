@@ -620,10 +620,7 @@ func resolveChannel(path string, bodyModel string, c *gin.Context, clientAPIKey 
 		if idx := strings.Index(path, "/models/"); idx >= 0 {
 			remaining := path[idx+len("/models/"):]
 			if colonIdx := strings.Index(remaining, ":"); colonIdx >= 0 {
-				pathModel := remaining[:colonIdx]
-				if bodyModel == "" {
-					bodyModel = pathModel
-				}
+				_ = remaining[:colonIdx]
 			}
 		}
 		ch := channel.GetDefault()
@@ -653,10 +650,6 @@ func resolveChannel(path string, bodyModel string, c *gin.Context, clientAPIKey 
 		}
 		return ch, nil, format
 	}
-}
-
-func sendAndHandleRequest(c *gin.Context, path string, mode int, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string, startTime time.Time) error {
-	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, bodyModel, startTime)
 }
 
 func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info *RelayInfo, body []byte, ch *config.ChannelConfig, adaptorOverride Adaptor, bodyModel string, startTime time.Time) error {
