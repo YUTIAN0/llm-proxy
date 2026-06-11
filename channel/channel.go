@@ -39,6 +39,7 @@ func Init(cfg *config.Config) {
 // ResolveAPIKey returns the channel config for a given API key and model
 // Supports model-based routing: different models can go to different channels
 // If no API key config matches, falls back to channel lookup or default
+// Model aliases are resolved before channel selection to ensure correct routing
 func ResolveAPIKey(apiKey, model string) (*config.ChannelConfig, *config.APIKeyConfig, string) {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
@@ -48,7 +49,21 @@ func ResolveAPIKey(apiKey, model string) (*config.ChannelConfig, *config.APIKeyC
 		chName := resolveChannelForModel(ak, model)
 		ch := manager.channels[chName]
 		if ch == nil {
-			ch = manager.channels[manager.defaultChannel]
+			// Try resolving model alias for routing
+			resolvedModel := ResolveModelAlias(model)
+			if resolvedModel != model {
+				chName = resolveChannelForModel(ak, resolvedModel)
+				ch = manager.channels[chName]
+			}
+			// If still no match, try to find channel that has this model
+			if ch == nil {
+				resolvedModel := ResolveModelAlias(model)
+				if ch = getChannelForModel(resolvedModel); ch != nil {
+					chName = ch.Name
+				} else {
+					ch = manager.channels[manager.defaultChannel]
+				}
+			}
 		}
 		return ch, ak, ak.Name
 	}
@@ -175,6 +190,21 @@ func GetAllChannels() map[string]*config.ChannelConfig {
 		result[k] = v
 	}
 	return result
+}
+
+// getChannelForModel returns the first channel that has the given model in its models list.
+// If no channel has the model, returns nil.
+func getChannelForModel(model string) *config.ChannelConfig {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	for _, ch := range manager.channels {
+		for _, m := range ch.Models {
+			if m == model {
+				return ch
+			}
+		}
+	}
+	return nil
 }
 
 // ResolveModelAlias resolves a model name using global aliases
