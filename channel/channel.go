@@ -197,7 +197,14 @@ func GetAllChannels() map[string]*config.ChannelConfig {
 func getChannelForModel(model string) *config.ChannelConfig {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
-	for _, ch := range manager.channels {
+	// Sort channels by name for deterministic order
+	names := make([]string, 0, len(manager.channels))
+	for name := range manager.channels {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ch := manager.channels[name]
 		for _, m := range ch.Models {
 			if m == model {
 				return ch
