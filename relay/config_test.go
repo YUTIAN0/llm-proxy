@@ -691,6 +691,9 @@ func TestRegression_ClaudeStreamFinishAndToolBlocks(t *testing.T) {
 			"finish_reason": "tool_calls",
 		}},
 	}, state)
+	// finish_reason defers message_delta/message_stop until the stream ends so
+	// the trailing usage-only chunk can be included.
+	adaptor.sendStreamEnd(c, state)
 
 	out := w.Body.String()
 	if !strings.Contains(out, `"stop_reason":"tool_use"`) {

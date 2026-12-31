@@ -353,6 +353,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 		info.UpstreamErrorType = ""
 		info.UpstreamErrorCode = ""
 		info.AttemptStartTime = time.Time{}
+		info.AuditWritten = false
 		info.ChannelName = ch.Name
 		info.APIKey = ch.APIKey
 		info.BaseURL = ch.BaseURL

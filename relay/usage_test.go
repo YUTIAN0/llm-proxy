@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -749,5 +751,178 @@ func TestWriteAuditLogIncludesMetadataAndFineDetails(t *testing.T) {
 	}
 	if e.TotalTokens != 200 || e.CacheReadTokens != 100 || e.CacheCreationTokens != 50 || e.ReasoningTokens != 12 {
 		t.Errorf("audit cache fields mismatch: %+v", e)
+	}
+}
+
+func TestStreamOpenAIToClaudeUsageOnlyChunkAfterFinish(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sse := strings.Join([]string{
+		`data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}`,
+		"",
+		`data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		`data: {"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":20}}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(sse))}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	info := &RelayInfo{OriginModel: "m"}
+	if err := (&ClaudeToOpenAIAdaptor{}).streamClaudeResponse(c, resp, info); err != nil {
+		t.Fatalf("streamClaudeResponse: %v", err)
+	}
+	events := parseSSEJSONEvents(t, w.Body.String())
+	if len(events) < 2 || events[len(events)-2]["type"] != "message_delta" ||
+		events[len(events)-1]["type"] != "message_stop" {
+		t.Fatalf("expected message_delta followed by message_stop, got %v", events)
+	}
+	usage, _ := events[len(events)-2]["usage"].(map[string]any)
+	if asInt(usage["input_tokens"]) != 60 || asInt(usage["cache_read_input_tokens"]) != 40 ||
+		asInt(usage["output_tokens"]) != 50 {
+		t.Fatalf("message_delta missing final usage: %v", usage)
+	}
+	if info.InputTokens != 100 || info.OutputTokens != 50 || info.TotalTokens != 150 ||
+		info.CacheReadTokens != 40 || info.ReasoningTokens != 20 {
+		t.Fatalf("unexpected info usage: %+v", info.TokenUsage)
+	}
+}
+
+func TestStreamClaudeReadErrorPreservesUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sse := "data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+		"data: {\"id\":\"x\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":150,\"prompt_tokens_details\":{\"cached_tokens\":40},\"completion_tokens_details\":{\"reasoning_tokens\":20}}}\n\n"
+	body := io.NopCloser(io.MultiReader(strings.NewReader(sse), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	resp := &http.Response{StatusCode: http.StatusOK, Body: body}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages", nil)
+	info := &RelayInfo{OriginModel: "m"}
+	if err := (&ClaudeToOpenAIAdaptor{}).streamClaudeResponse(c, resp, info); err == nil {
+		t.Fatal("expected stream read error")
+	}
+	if info.InputTokens != 100 || info.OutputTokens != 50 || info.TotalTokens != 150 ||
+		info.CacheReadTokens != 40 || info.ReasoningTokens != 20 {
+		t.Fatalf("usage lost after read error: %+v", info.TokenUsage)
+	}
+	if !strings.Contains(w.Body.String(), "event: message_stop") {
+		t.Errorf("expected clean stream end after finish_reason, got %s", w.Body.String())
+	}
+}
+
+func TestResponsesFallbackFailureWritesFinalAudit(t *testing.T) {
+	auditFile := t.TempDir() + "/audit.jsonl"
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/responses") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"not_found_error","message":"responses unsupported"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"type":"server_error","code":"overloaded","message":"busy"}}`))
+	}))
+	defer stub.Close()
+
+	cfg := &config.Config{
+		DefaultChannel: "probe-fail",
+		Channels:       []config.ChannelConfig{{Name: "probe-fail", BaseURL: stub.URL, Format: "openai", Models: []string{"probe-fail-model"}}},
+		Retry: config.RetryConfig{
+			Enabled: true, MaxAttempts: 2, StatusCodes: []int{503},
+			InitialBackoff: "1ms", MaxBackoff: "1ms", Multiplier: 1,
+		},
+		Log: config.LogConfig{AuditFile: auditFile},
+	}
+	router := setupFeatureRouter(t, cfg)
+	w := doFeatureRequest(router, "POST", "/v1/responses",
+		`{"model":"probe-fail-model","input":"hi"}`, "")
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 after fallback failure, got %d: %s", w.Code, w.Body.String())
+	}
+	entries, err := logger.ReadAuditFile(auditFile)
+	if err != nil {
+		t.Fatalf("ReadAuditFile: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 final audit entry, got %d: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.StatusCode != http.StatusBadGateway || e.Error == "" ||
+		e.Endpoint != "/v1/responses" || e.Format != "responses" || e.UpstreamFormat != "openai" {
+		t.Fatalf("unexpected final audit entry: %+v", e)
+	}
+}
+
+func TestCompact503FallsBackToConversionSingleAudit(t *testing.T) {
+	auditFile := t.TempDir() + "/audit.jsonl"
+	var compactHits, chatHits atomic.Int32
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/responses/compact"):
+			compactHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"server_error","message":"busy"}}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			chatHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(openAIChatResponse("compacted")))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer stub.Close()
+
+	cfg := &config.Config{
+		DefaultChannel: "compact-503",
+		Channels:       []config.ChannelConfig{{Name: "compact-503", BaseURL: stub.URL, Format: "openai", Models: []string{"compact-503-model"}}},
+		Retry: config.RetryConfig{
+			Enabled: true, MaxAttempts: 2, StatusCodes: []int{503},
+			InitialBackoff: "1ms", MaxBackoff: "1ms", Multiplier: 1,
+		},
+		Log: config.LogConfig{AuditFile: auditFile},
+	}
+	router := setupFeatureRouter(t, cfg)
+	w := doFeatureRequest(router, "POST", "/v1/responses/compact",
+		`{"model":"compact-503-model","input":"hello"}`, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected compact fallback 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"response.compaction"`) ||
+		!strings.Contains(w.Body.String(), `"compacted"`) {
+		t.Errorf("unexpected compact response: %s", w.Body.String())
+	}
+	if compactHits.Load() != 1 || chatHits.Load() != 1 {
+		t.Errorf("expected 1 compact and 1 chat hit, got compact=%d chat=%d",
+			compactHits.Load(), chatHits.Load())
+	}
+	entries, err := logger.ReadAuditFile(auditFile)
+	if err != nil {
+		t.Fatalf("ReadAuditFile: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 audit entry, got %d: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.StatusCode != http.StatusOK || e.Endpoint != "/v1/responses/compact" ||
+		e.Format != "responses_compact" || e.UpstreamFormat != "openai" {
+		t.Fatalf("unexpected compact audit entry: %+v", e)
+	}
+}
+
+func TestParseUpstreamErrorFieldsGeminiStatus(t *testing.T) {
+	errType, errCode, message := parseUpstreamErrorFields(
+		[]byte(`{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}`))
+	if errType != "INVALID_ARGUMENT" || errCode != "400" || message != "bad request" {
+		t.Fatalf("unexpected parsed fields: type=%q code=%q message=%q", errType, errCode, message)
+	}
+	errType, errCode, _ = parseUpstreamErrorFields(
+		[]byte(`{"error":{"type":"invalid_request_error","code":"bad_param","message":"x"}}`))
+	if errType != "invalid_request_error" || errCode != "bad_param" {
+		t.Fatalf("type should take precedence over status: type=%q code=%q", errType, errCode)
 	}
 }

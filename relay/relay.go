@@ -333,6 +333,7 @@ func RelayHandler(c *gin.Context) {
 		info.UpstreamErrorType = ""
 		info.UpstreamErrorCode = ""
 		info.AttemptStartTime = time.Time{}
+		info.AuditWritten = false
 
 		if attempt > 0 {
 			logger.Request(info.RequestID).Warn("retry attempt",
@@ -610,8 +611,12 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 				if info.UpstreamErrorType == "" {
 					info.UpstreamErrorType = classifyStreamError(streamErr)
 				}
-				logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
 				recordChannelStats(info, info.OriginModel)
+				// If nothing was written yet the outer retry loop (or its final
+				// failure block) owns logging this attempt.
+				if c.Writer.Written() {
+					logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
+				}
 				return streamErr
 			}
 			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)

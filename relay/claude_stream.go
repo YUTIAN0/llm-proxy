@@ -46,6 +46,14 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 	state := &ClaudeStreamState{
 		ToolBlocks: make(map[int]*ToolBlockState),
 	}
+	// Always sync usage accumulated so far, including when the upstream stream
+	// errors mid-way, so metrics, audit and channel stats record partial usage.
+	defer func() {
+		info.TokenUsage = state.Usage
+		if info.InputTokens == 0 {
+			info.InputTokens = info.PreCountTokens
+		}
+	}()
 
 	var utf8Remainder []byte
 	scanner := bufio.NewScanner(resp.Body)
@@ -105,6 +113,12 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 
 	if err := scanner.Err(); err != nil {
 		log.Printf("[relay] stream read error: %v", err)
+		// If the upstream already signalled a finish reason, close the client
+		// stream cleanly with the usage received so far before reporting error.
+		if !state.SentMessageStop && state.StopReason != "" {
+			a.sendStreamEnd(c, state)
+			flusher.Flush()
+		}
 		return err
 	}
 
@@ -115,10 +129,6 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 		flusher.Flush()
 	}
 
-	info.TokenUsage = state.Usage
-	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
-	}
 	return nil
 }
 
@@ -256,26 +266,12 @@ func (a *ClaudeToOpenAIAdaptor) openaiSseToClaudeWithState(c *gin.Context, sseEv
 		}
 	}
 
-	if finishReason != "" && !state.SentMessageStop {
-		state.SentMessageStop = true
-		stopReason := mapStopReasonFromFinish(finishReason)
-		state.StopReason = stopReason
-
+	if finishReason != "" && state.StopReason == "" {
+		// Defer message_delta/message_stop until the stream ends so the
+		// standard OpenAI final usage-only chunk (choices: []) that arrives
+		// after finish_reason is included in the Claude usage block.
+		state.StopReason = mapStopReasonFromFinish(finishReason)
 		a.flushPendingText(c, state)
-		a.stopOpenBlocks(c, state)
-
-		c.Writer.WriteString("event: message_delta\n")
-		deltaData, _ := json.Marshal(MessageDeltaEvent{
-			Type:  "message_delta",
-			Usage: claudeMessageDeltaUsage(&state.Usage),
-			Delta: MessageDeltaContent{
-				StopReason: stopReason,
-			},
-		})
-		c.Writer.WriteString("data: " + string(deltaData) + "\n\n")
-
-		c.Writer.WriteString("event: message_stop\n")
-		c.Writer.WriteString("data: {\"type\":\"message_stop\"}\n\n")
 	}
 }
 

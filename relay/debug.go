@@ -266,6 +266,11 @@ func parseUpstreamErrorFields(body []byte) (errType, errCode, message string) {
 		if s, ok := errObj["type"].(string); ok {
 			errType = s
 		}
+		if errType == "" {
+			if s, ok := errObj["status"].(string); ok {
+				errType = s
+			}
+		}
 		if v, ok := errObj["code"]; ok && v != nil {
 			errCode = fmt.Sprint(v)
 		}
