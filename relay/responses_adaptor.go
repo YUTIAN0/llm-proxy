@@ -65,7 +65,7 @@ func (a *ResponsesAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBod
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +136,9 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
 
 	var outputText strings.Builder
+	var reasoningText strings.Builder
 	var usageText strings.Builder
+	var streamFinishReason string
 	sentCreated := false
 	sentOutputItemAdded := false
 	messageOutputIndex := -1
@@ -234,6 +236,24 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 			info.UpstreamModel = m
 		}
 
+		// Upstream stream error event: terminate with Responses-compatible events.
+		if errObj, ok := chunk["error"]; ok && errObj != nil {
+			sendEvent("error", map[string]any{
+				"error": errObj,
+			})
+			sendEvent("response.failed", map[string]any{
+				"response": map[string]any{
+					"id":     responseID,
+					"object": "response",
+					"status": "failed",
+					"model":  info.OriginModel,
+					"error":  errObj,
+					"output": []any{},
+				},
+			})
+			return nil
+		}
+
 		// Extract usage from chunk if available (including usage-only chunks)
 		if usageRaw, ok := chunk["usage"].(map[string]any); ok {
 			if pt, ok := usageRaw["prompt_tokens"].(float64); ok {
@@ -278,6 +298,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 				if !sendResponseCreated() {
 					return nil
 				}
+				reasoningText.WriteString(rc)
 				usageText.WriteString(rc)
 				sendEvent("response.reasoning_summary_text.delta", map[string]any{
 					"delta": rc,
@@ -367,11 +388,31 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 
 		// Handle finish_reason
 		if finishReason != "" {
-			_ = finishReason
+			if finishReason == "length" {
+				// Remember truncation so response.completed can report status=incomplete.
+				streamFinishReason = finishReason
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		sendEvent("response.failed", map[string]any{
+			"response": map[string]any{
+				"id":     responseID,
+				"object": "response",
+				"status": "failed",
+				"model":  info.OriginModel,
+				"error":  map[string]any{"message": err.Error(), "type": "stream_error"},
+				"output": []any{},
+			},
+		})
 		return err
+	}
+
+	// Send reasoning summary completion before final output events.
+	if reasoningText.Len() > 0 {
+		sendEvent("response.reasoning_summary_text.done", map[string]any{
+			"text": reasoningText.String(),
+		})
 	}
 
 	// Send output_text.done for the text content
@@ -389,6 +430,11 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 		itemID := toolCallItemIDByID[callID]
 		name := toolCallNameByID[callID]
 		args := toolCallArgsByID[callID]
+		sendEvent("response.function_call_arguments.done", map[string]any{
+			"output_index": toolCallOutputIndexByID[callID],
+			"item_id":      itemID,
+			"arguments":    args,
+		})
 		sendEvent("response.output_item.done", map[string]any{
 			"output_index": toolCallOutputIndexByID[callID],
 			"item": map[string]any{
@@ -482,28 +528,33 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 		completedOutput = append(completedOutput, entry.item)
 	}
 
-	// Send response.completed
+	// Send response.completed (or incomplete when upstream hit max tokens)
 	totalTokens := info.InputTokens + info.OutputTokens
-	sendEvent("response.completed", map[string]any{
-		"response": map[string]any{
-			"id":         responseID,
-			"object":     "response",
-			"created_at": createdAt,
-			"status":     "completed",
-			"model": func() string {
-				if model != "" {
-					return model
-				}
-				return info.OriginModel
-			}(),
-			"output": completedOutput,
-			"usage": map[string]any{
-				"input_tokens":  info.InputTokens,
-				"output_tokens": info.OutputTokens,
-				"total_tokens":  totalTokens,
-			},
+	responseObj := map[string]any{
+		"id":         responseID,
+		"object":     "response",
+		"created_at": createdAt,
+		"status":     "completed",
+		"model": func() string {
+			if model != "" {
+				return model
+			}
+			return info.OriginModel
+		}(),
+		"output": completedOutput,
+		"usage": map[string]any{
+			"input_tokens":  info.InputTokens,
+			"output_tokens": info.OutputTokens,
+			"total_tokens":  totalTokens,
 		},
-	})
+	}
+	eventType := "response.completed"
+	if streamFinishReason == "length" {
+		responseObj["status"] = "incomplete"
+		responseObj["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+		eventType = "response.incomplete"
+	}
+	sendEvent(eventType, map[string]any{"response": responseObj})
 
 	// Final [DONE]
 	fmt.Fprintf(c.Writer, "data: [DONE]\n\n")
@@ -566,7 +617,7 @@ func (a *ResponsesPassthroughAdaptor) DoRequest(c *gin.Context, info *RelayInfo,
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

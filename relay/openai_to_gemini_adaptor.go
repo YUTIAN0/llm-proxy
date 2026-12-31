@@ -71,7 +71,7 @@ func (a *OpenAIToGeminiAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest("POST", url, requestBody)
+	req, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

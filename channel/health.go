@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/llm-proxy/config"
 	"github.com/llm-proxy/logger"
+	"github.com/llm-proxy/metrics"
 	"github.com/llm-proxy/proxy"
 )
 
@@ -42,12 +44,38 @@ type HealthChecker struct {
 	unhealthyThreshold int
 	healthyThreshold   int
 	stopCh             chan struct{}
+	stopOnce           sync.Once
 }
 
-var healthChecker *HealthChecker
+var (
+	healthChecker   *HealthChecker
+	healthCheckerMu sync.RWMutex
+)
+
+func (hc *HealthChecker) stop() {
+	if hc == nil {
+		return
+	}
+	hc.stopOnce.Do(func() { close(hc.stopCh) })
+}
+
+// StopHealthChecker stops the background health checker, if running.
+func StopHealthChecker() {
+	healthCheckerMu.Lock()
+	hc := healthChecker
+	healthChecker = nil
+	healthCheckerMu.Unlock()
+	hc.stop()
+	manager.mu.RLock()
+	for name := range manager.channels {
+		metrics.SetChannelHealth(name, string(Unknown))
+	}
+	manager.mu.RUnlock()
+}
 
 func InitHealthChecker(cfg config.HealthCheckConfig, channels map[string]*config.ChannelConfig) {
 	if !cfg.Enabled {
+		StopHealthChecker()
 		return
 	}
 
@@ -84,15 +112,11 @@ func InitHealthChecker(cfg config.HealthCheckConfig, channels map[string]*config
 		hc.timeout = 5 * time.Second
 	}
 
-	if healthChecker != nil {
-		select {
-		case <-healthChecker.stopCh:
-		default:
-			close(healthChecker.stopCh)
-		}
-	}
-
+	healthCheckerMu.Lock()
+	old := healthChecker
 	healthChecker = hc
+	healthCheckerMu.Unlock()
+	old.stop()
 
 	// Initialize health status for all channels
 	for name, ch := range channels {
@@ -101,6 +125,7 @@ func InitHealthChecker(cfg config.HealthCheckConfig, channels map[string]*config
 			Status: Unknown,
 			mu:     sync.RWMutex{},
 		}
+		metrics.SetChannelHealth(name, string(Unknown))
 	}
 
 	if hc.interval > 0 {
@@ -155,7 +180,9 @@ func (hc *HealthChecker) checkChannel(name string) {
 		return
 	}
 
-	req, err := buildProbeRequest(ch)
+	ctx, cancel := context.WithTimeout(context.Background(), hc.timeout)
+	defer cancel()
+	req, err := buildProbeRequest(ctx, ch)
 	if err != nil {
 		chHealth.mu.Lock()
 		hc.recordFailureLocked(chHealth, fmt.Sprintf("failed to create request: %v", err))
@@ -176,6 +203,7 @@ func (hc *HealthChecker) checkChannel(name string) {
 		chHealth.ResponseTime = elapsed
 		status := chHealth.Status
 		chHealth.mu.Unlock()
+		metrics.SetChannelHealth(name, string(status))
 		log.Printf("[health] channel=%s status=%s error=%s duration=%v", name, status, err, elapsed)
 		logger.Error("health check failed",
 			logger.Fields{"code": logger.CodeHealthUnhealthy, "channel": name, "error": err.Error(), "duration": elapsed})
@@ -200,6 +228,7 @@ func (hc *HealthChecker) checkChannel(name string) {
 	status := chHealth.Status
 	okCount, failCount := chHealth.ConsecutiveOk, chHealth.ConsecutiveFail
 	chHealth.mu.Unlock()
+	metrics.SetChannelHealth(name, string(status))
 
 	log.Printf("[health] channel=%s status=%s consecutive_ok=%d consecutive_fail=%d duration=%v",
 		name, status, okCount, failCount, elapsed)
@@ -218,7 +247,7 @@ func (hc *HealthChecker) recordFailureLocked(chHealth *ChannelHealth, msg string
 }
 
 // buildProbeRequest builds a minimal request appropriate for the channel's upstream format.
-func buildProbeRequest(ch *config.ChannelConfig) (*http.Request, error) {
+func buildProbeRequest(ctx context.Context, ch *config.ChannelConfig) (*http.Request, error) {
 	baseURL := strings.TrimRight(ch.BaseURL, "/")
 	baseNoV1 := strings.TrimSuffix(baseURL, "/v1")
 	model := "gpt-3.5-turbo"
@@ -241,7 +270,7 @@ func buildProbeRequest(ch *config.ChannelConfig) (*http.Request, error) {
 		body = []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":1}`, model))
 	}
 
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -269,11 +298,13 @@ func buildProbeRequest(ch *config.ChannelConfig) (*http.Request, error) {
 
 // IsHealthy returns true if the channel is healthy or unknown (not yet checked)
 func IsHealthy(name string) bool {
-	if healthChecker == nil {
+	healthCheckerMu.RLock()
+	hc := healthChecker
+	healthCheckerMu.RUnlock()
+	if hc == nil {
 		return true
 	}
 
-	hc := healthChecker
 	hc.mu.RLock()
 	ch, ok := hc.channels[name]
 	hc.mu.RUnlock()
@@ -289,11 +320,13 @@ func IsHealthy(name string) bool {
 
 // GetHealthStatus returns the health status of a channel
 func GetHealthStatus(name string) HealthStatus {
-	if healthChecker == nil {
+	healthCheckerMu.RLock()
+	hc := healthChecker
+	healthCheckerMu.RUnlock()
+	if hc == nil {
 		return Unknown
 	}
 
-	hc := healthChecker
 	hc.mu.RLock()
 	ch, ok := hc.channels[name]
 	hc.mu.RUnlock()
@@ -309,11 +342,13 @@ func GetHealthStatus(name string) HealthStatus {
 
 // GetAllHealth returns health status of all channels
 func GetAllHealth() []map[string]any {
-	if healthChecker == nil {
+	healthCheckerMu.RLock()
+	hc := healthChecker
+	healthCheckerMu.RUnlock()
+	if hc == nil {
 		return nil
 	}
 
-	hc := healthChecker
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 

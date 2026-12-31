@@ -1,61 +1,227 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/config"
 	"github.com/llm-proxy/logger"
+	"github.com/llm-proxy/metrics"
 	"github.com/llm-proxy/proxy"
 	"github.com/llm-proxy/relay"
 	"github.com/llm-proxy/service"
 )
 
+type configStore struct {
+	mu   sync.RWMutex
+	cfg  *config.Config
+	path string
+}
+
+func (s *configStore) get() *config.Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *configStore) set(cfg *config.Config) {
+	s.mu.Lock()
+	s.cfg = cfg
+	s.mu.Unlock()
+}
+
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	flag.Parse()
 
+	store := &configStore{path: *configPath}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
 	}
+	if err := applyConfig(cfg, store.get()); err != nil {
+		log.Fatalf("failed to apply config: %v", err)
+	}
+	store.set(cfg)
 
-	// Initialize logger
-	err = logger.Init(logger.Config{
+	var ready atomic.Bool
+	ready.Store(true)
+	router := buildRouter(store, &ready)
+
+	addr := ":8080"
+	if cfg.Server.Port > 0 {
+		addr = fmt.Sprintf(":%d", cfg.Server.Port)
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           router,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Printf("starting server on %s", addr)
+		if cfg.Server.TLS.Cert != "" && cfg.Server.TLS.Key != "" {
+			serverErr <- srv.ListenAndServeTLS(cfg.Server.TLS.Cert, cfg.Server.TLS.Key)
+		} else {
+			serverErr <- srv.ListenAndServe()
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
+	lastStat := fileStat(*configPath)
+	var watchTicker *time.Ticker
+	var watchCh <-chan time.Time
+	if watchEnabled(cfg) {
+		watchTicker = time.NewTicker(watchInterval(cfg))
+		watchCh = watchTicker.C
+		defer watchTicker.Stop()
+	}
+
+	for {
+		select {
+		case err := <-serverErr:
+			if err != nil && err != http.ErrServerClosed {
+				log.Printf("server error: %v", err)
+			}
+			shutdownServer(srv, store, &ready)
+			return
+		case sig := <-sigCh:
+			if sig == syscall.SIGHUP {
+				lastStat = reloadConfig(store, lastStat)
+				if watchTicker != nil {
+					watchTicker.Reset(watchInterval(store.get()))
+				}
+				continue
+			}
+			log.Printf("received signal %v, shutting down", sig)
+			shutdownServer(srv, store, &ready)
+			return
+		case <-watchCh:
+			stat := fileStat(*configPath)
+			if stat.changed(lastStat) {
+				lastStat = reloadConfig(store, lastStat)
+				if watchTicker != nil {
+					next := store.get()
+					if watchEnabled(next) {
+						watchTicker.Reset(watchInterval(next))
+					} else {
+						watchTicker.Stop()
+						watchCh = nil
+					}
+				}
+			}
+		}
+	}
+}
+
+type fileMeta struct {
+	modTime time.Time
+	size    int64
+	exists  bool
+}
+
+func fileStat(path string) fileMeta {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileMeta{}
+	}
+	return fileMeta{modTime: info.ModTime(), size: info.Size(), exists: true}
+}
+
+func (m fileMeta) changed(old fileMeta) bool {
+	if !m.exists {
+		return false
+	}
+	return m.modTime != old.modTime || m.size != old.size || !old.exists
+}
+
+func watchEnabled(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Server.WatchConfig == nil {
+		return true
+	}
+	return *cfg.Server.WatchConfig
+}
+
+func watchInterval(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Server.WatchInterval != "" {
+		if d, err := time.ParseDuration(cfg.Server.WatchInterval); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 5 * time.Second
+}
+
+func reloadConfig(store *configStore, oldStat fileMeta) fileMeta {
+	cfg, err := config.Load(store.path)
+	if err != nil {
+		log.Printf("config reload failed, keeping previous config: %v", err)
+		logger.Error("config reload failed", logger.Fields{"code": logger.CodeConfigInvalid, "error": err.Error()})
+		metrics.RecordConfigReload(false)
+		return oldStat
+	}
+	oldCfg := store.get()
+	if err := applyConfig(cfg, oldCfg); err != nil {
+		log.Printf("config reload failed while applying, keeping previous state where possible: %v", err)
+		logger.Error("config apply failed", logger.Fields{"code": logger.CodeConfigInvalid, "error": err.Error()})
+		metrics.RecordConfigReload(false)
+		return oldStat
+	}
+	store.set(cfg)
+	if oldCfg != nil {
+		if cfg.Server.Port != oldCfg.Server.Port || cfg.Server.TLS != oldCfg.Server.TLS {
+			log.Printf("warning: server.port/tls changed; restart required to rebind listener")
+		}
+	}
+	log.Printf("configuration reloaded from %s", store.path)
+	logger.Info("configuration reloaded", logger.Fields{"path": store.path})
+	metrics.RecordConfigReload(true)
+	return fileStat(store.path)
+}
+
+// applyConfig applies a validated configuration to all runtime components.
+func applyConfig(cfg *config.Config, oldCfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("nil config")
+	}
+	if err := logger.Init(logger.Config{
 		Level:     cfg.Log.Level,
 		File:      cfg.Log.File,
 		MaxSize:   cfg.Log.MaxSize,
 		MaxFiles:  cfg.Log.MaxFiles,
 		AuditFile: cfg.Log.AuditFile,
 		Format:    cfg.Log.Format,
-	})
-	if err != nil {
-		log.Fatalf("failed to init logger: %v", err)
+	}); err != nil {
+		return fmt.Errorf("init logger: %w", err)
 	}
-
 	channel.Init(cfg)
 	channel.InitStats(cfg.Stats)
 	service.InitTokenEncoders()
 	relay.SetConfig(cfg)
-	channels := channel.GetAllChannels()
-	channel.InitHealthChecker(cfg.HealthCheck, channels)
+	channel.InitHealthChecker(cfg.HealthCheck, channel.GetAllChannels())
 
-	// Initialize proxy if configured
 	proxy.Init(cfg.Proxy)
-	if proxy.IsEnabled() {
-		log.Printf("proxy enabled: socks5://%s", cfg.Proxy.Addr)
-	}
-
-	// SSL verification setting (default: verify)
 	verifySSL := true
 	if cfg.Server.VerifySSL != nil {
 		verifySSL = *cfg.Server.VerifySSL
@@ -64,7 +230,32 @@ func main() {
 	if !verifySSL {
 		log.Printf("warning: upstream TLS certificate verification is disabled")
 	}
+	_ = oldCfg
+	return nil
+}
 
+func shutdownServer(srv *http.Server, store *configStore, ready *atomic.Bool) {
+	ready.Store(false)
+	cfg := store.get()
+	timeout := 30 * time.Second
+	if cfg != nil && cfg.Server.ShutdownTimeout != "" {
+		if d, err := time.ParseDuration(cfg.Server.ShutdownTimeout); err == nil && d > 0 {
+			timeout = d
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("graceful shutdown timed out or failed: %v", err)
+		_ = srv.Close()
+	}
+	channel.StopHealthChecker()
+	channel.StopStats()
+	proxy.CloseIdleConnections()
+	log.Printf("server stopped")
+}
+
+func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
 	r := gin.Default()
 
 	// OpenAI compatible and Claude/Gemini relay handlers
@@ -73,9 +264,10 @@ func main() {
 
 	// GET /v1/models and GET /v1/models/:model
 	r.GET("/v1/*path", func(c *gin.Context) {
+		cfg := store.get()
 		fullPath := c.Param("path")
 		clientAPIKey := extractAPIKey(c)
-		if (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
+		if cfg != nil && (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
 			return
 		}
@@ -126,9 +318,10 @@ func main() {
 
 	// GET /v1beta/models - Gemini-style model list
 	r.GET("/v1beta/*path", func(c *gin.Context) {
+		cfg := store.get()
 		fullPath := c.Param("path")
 		clientAPIKey := extractAPIKey(c)
-		if (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
+		if cfg != nil && (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
 			return
 		}
@@ -155,9 +348,25 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
+	// Liveness and readiness probes
+	r.GET("/livez", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "alive"})
+	})
+	r.GET("/readyz", func(c *gin.Context) {
+		if ready == nil || !ready.Load() || store.get() == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+
+	// Prometheus metrics endpoint
+	r.GET("/metrics", gin.WrapH(metrics.Handler()))
+
 	// GET /health/channels - channel health status (admin only when admin_key is set)
 	r.GET("/health/channels", func(c *gin.Context) {
-		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
@@ -165,13 +374,34 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"channels": health})
 	})
 
-	// GET /usage - usage report (JSON or text)
-	r.GET("/usage", func(c *gin.Context) {
-		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+	// GET /admin/stats - live runtime statistics
+	r.GET("/admin/stats", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
-		if cfg.Log.AuditFile == "" {
+		c.JSON(http.StatusOK, buildAdminStats(cfg))
+	})
+
+	// GET /admin/errors - query failed requests from the audit log
+	r.GET("/admin/errors", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		queryAuditErrors(c, cfg)
+	})
+
+	// GET /usage - usage report (JSON or text)
+	r.GET("/usage", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		if cfg == nil || cfg.Log.AuditFile == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
 			return
 		}
@@ -193,12 +423,13 @@ func main() {
 
 	// GET /usage/{key} - usage stats for a specific API key
 	r.GET("/usage/:key", func(c *gin.Context) {
-		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
 		keyName := c.Param("key")
-		if cfg.Log.AuditFile == "" {
+		if cfg == nil || cfg.Log.AuditFile == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
 			return
 		}
@@ -207,7 +438,6 @@ func main() {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		// Filter entries by API key
 		var filtered []logger.AuditEntry
 		for _, e := range entries {
 			if e.APIKeyName == keyName {
@@ -225,17 +455,142 @@ func main() {
 		}
 	})
 
-	addr := ":8080"
-	if cfg.Server.Port > 0 {
-		addr = fmt.Sprintf(":%d", cfg.Server.Port)
+	return r
+}
+
+func adminKey(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Server.AdminKey
+}
+
+func buildAdminStats(cfg *config.Config) gin.H {
+	cfgSummary := gin.H{}
+	var keys []map[string]any
+	if cfg != nil {
+		var channels []map[string]any
+		for _, ch := range cfg.Channels {
+			channels = append(channels, map[string]any{
+				"name":           ch.Name,
+				"format":         ch.Format,
+				"models":         ch.Models,
+				"weight":         ch.Weight,
+				"priority":       ch.Priority,
+				"max_concurrent": ch.MaxConcurrent,
+			})
+		}
+		cfgSummary["channels"] = channels
+		cfgSummary["default_channel"] = cfg.DefaultChannel
+		cfgSummary["routing_strategy"] = cfg.Routing.Strategy
+		cfgSummary["retry"] = cfg.Retry
+		cfgSummary["api_keys"] = len(cfg.APIKeys)
+		for _, ak := range cfg.APIKeys {
+			keys = append(keys, channel.APIKeyQuotaStatus(ak.Key, &ak))
+		}
+	}
+	return gin.H{
+		"metrics":          metrics.GetSnapshot(),
+		"channels":         cfgSummary["channels"],
+		"default_channel":  cfgSummary["default_channel"],
+		"routing_strategy": cfgSummary["routing_strategy"],
+		"retry":            cfgSummary["retry"],
+		"health":           channel.GetAllHealth(),
+		"circuit_breakers": relay.GetCircuitBreakers(),
+		"concurrency":      channel.ChannelConcurrencySnapshot(),
+		"stats":            channel.StatsSnapshot(),
+		"api_key_quotas":   keys,
+	}
+}
+
+func queryAuditErrors(c *gin.Context, cfg *config.Config) {
+	if cfg == nil || cfg.Log.AuditFile == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
+		return
+	}
+	entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	channelFilter := c.Query("channel")
+	modelFilter := c.Query("model")
+	keyFilter := c.Query("key")
+	var since time.Time
+	if sinceStr := c.Query("since"); sinceStr != "" {
+		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
+			since = t
+		} else if d, err := time.ParseDuration(sinceStr); err == nil && d > 0 {
+			since = time.Now().Add(-d)
+		}
+	}
+	minStatus := 400
+	statusQuery := c.Query("min_status")
+	if statusQuery == "" {
+		statusQuery = c.Query("status")
+	}
+	if statusQuery != "" {
+		if n, err := strconv.Atoi(statusQuery); err == nil && n >= 0 {
+			minStatus = n
+		}
+	}
+	limit := 100
+	if s := c.Query("limit"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	offset := 0
+	if s := c.Query("offset"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n >= 0 {
+			offset = n
+		}
 	}
 
-	log.Printf("starting server on %s", addr)
-	if cfg.Server.TLS.Cert != "" && cfg.Server.TLS.Key != "" {
-		log.Fatal(r.RunTLS(addr, cfg.Server.TLS.Cert, cfg.Server.TLS.Key))
-	} else {
-		log.Fatal(r.Run(addr))
+	var filtered []logger.AuditEntry
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.StatusCode < minStatus {
+			continue
+		}
+		if channelFilter != "" && e.ChannelName != channelFilter {
+			continue
+		}
+		if modelFilter != "" && e.Model != modelFilter {
+			continue
+		}
+		if keyFilter != "" && e.APIKeyName != keyFilter {
+			continue
+		}
+		if !since.IsZero() {
+			t, err := time.Parse(time.RFC3339, e.Timestamp)
+			if err != nil || t.Before(since) {
+				continue
+			}
+		}
+		filtered = append(filtered, e)
 	}
+	total := len(filtered)
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := filtered[offset:end]
+	if page == nil {
+		page = []logger.AuditEntry{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+		"errors": page,
+	})
 }
 
 func extractAPIKey(c *gin.Context) string {

@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/llm-proxy/config"
+	"github.com/llm-proxy/metrics"
 )
 
 type Manager struct {
@@ -23,9 +24,10 @@ var manager = &Manager{
 }
 
 func Init(cfg *config.Config) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
-
 	manager.channels = make(map[string]*config.ChannelConfig, len(cfg.Channels))
 	manager.apiKeys = make(map[string]*config.APIKeyConfig, len(cfg.APIKeys))
 	manager.defaultChannel = cfg.DefaultChannel
@@ -33,11 +35,15 @@ func Init(cfg *config.Config) {
 	for i := range cfg.Channels {
 		ch := &cfg.Channels[i]
 		manager.channels[ch.Name] = ch
+		metrics.SetChannelHealth(ch.Name, string(GetHealthStatus(ch.Name)))
 	}
 	for i := range cfg.APIKeys {
 		k := &cfg.APIKeys[i]
 		manager.apiKeys[k.Key] = k
 	}
+	initChannelConcurrency(cfg.Channels)
+	resetLoadBalancerState()
+	manager.mu.Unlock()
 }
 
 // ResolveAPIKey returns the channel config for a given API key and model
@@ -45,47 +51,135 @@ func Init(cfg *config.Config) {
 // If no API key config matches, falls back to channel lookup or default
 // Model aliases are resolved before channel selection to ensure correct routing
 func ResolveAPIKey(apiKey, model string) (*config.ChannelConfig, *config.APIKeyConfig, string) {
+	candidates, ak, name := ResolveChannelCandidates(apiKey, model)
+	if len(candidates) > 0 {
+		return candidates[0], ak, name
+	}
+	return nil, ak, name
+}
+
+// ResolveChannelCandidates returns all channels eligible for an API key and
+// model, in configuration order. The caller can then apply health checks,
+// priority and load-balancing strategy before trying channels in order.
+func ResolveChannelCandidates(apiKey, model string) ([]*config.ChannelConfig, *config.APIKeyConfig, string) {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 
 	// Check if this is a configured API key
 	if ak, ok := manager.apiKeys[apiKey]; ok {
-		chName := resolveChannelForModel(ak, model)
-		ch := manager.channels[chName]
-		if ch == nil {
-			// Try resolving model alias for routing
-			resolvedModel := resolveModelAliasLocked(model)
-			if resolvedModel != model {
-				chName = resolveChannelForModel(ak, resolvedModel)
-				ch = manager.channels[chName]
+		resolvedModel := resolveModelAliasLocked(model)
+		// Explicit model -> channel mapping wins. Check the raw model first,
+		// then the alias-resolved model.
+		if names := resolveChannelNamesForModel(ak, model); len(names) > 0 {
+			if chs := channelsByNamesLocked(names); len(chs) > 0 {
+				return chs, ak, ak.Name
 			}
-			// If still no match, try to find channel that has this model
-			if ch == nil {
-				if ch = getChannelForModelLocked(resolvedModel); ch != nil {
-					chName = ch.Name
-				} else {
-					ch = manager.channels[manager.defaultChannel]
+		}
+		if resolvedModel != model {
+			if names := resolveChannelNamesForModel(ak, resolvedModel); len(names) > 0 {
+				if chs := channelsByNamesLocked(names); len(chs) > 0 {
+					return chs, ak, ak.Name
 				}
 			}
 		}
-		return ch, ak, ak.Name
+		if chs := channelsForModelLocked(resolvedModel); len(chs) > 0 {
+			return chs, ak, ak.Name
+		}
+		if ch := manager.channels[manager.defaultChannel]; ch != nil {
+			return []*config.ChannelConfig{ch}, ak, ak.Name
+		}
+		return nil, ak, ak.Name
 	}
 
-	// Check if it matches a channel's API key (pass-through mode)
+	// Check if it matches a channel's API key (pass-through mode). An empty
+	// client key must not match channels that have no upstream API key,
+	// otherwise model routing and load balancing would always pick one.
+	if apiKey != "" {
+		names := make([]string, 0, len(manager.channels))
+		for name := range manager.channels {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ch := manager.channels[name]
+			if ch.APIKey == apiKey {
+				return []*config.ChannelConfig{ch}, nil, ch.Name
+			}
+		}
+	}
+
+	// No match - route by model if possible, otherwise default channel.
+	resolvedModel := resolveModelAliasLocked(model)
+	if chs := channelsForModelLocked(resolvedModel); len(chs) > 0 {
+		return chs, nil, ""
+	}
+	if ch := manager.channels[manager.defaultChannel]; ch != nil {
+		return []*config.ChannelConfig{ch}, nil, ""
+	}
+	return nil, nil, ""
+}
+
+// resolveChannelNamesForModel returns all channels mapped to the first matching
+// model pattern, preserving the configured slice order.
+func resolveChannelNamesForModel(ak *config.APIKeyConfig, model string) []string {
+	if ak == nil || len(ak.Channels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(ak.Channels))
+	for k := range ak.Channels {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	for _, pattern := range keys {
+		if modelMatch(pattern, model) && len(ak.Channels[pattern]) > 0 {
+			return ak.Channels[pattern]
+		}
+	}
+	return nil
+}
+
+func channelsByNamesLocked(names []string) []*config.ChannelConfig {
+	result := make([]*config.ChannelConfig, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		if ch := manager.channels[name]; ch != nil {
+			seen[name] = true
+			result = append(result, ch)
+		}
+	}
+	return result
+}
+
+// channelsForModelLocked returns every channel that lists model, sorted by
+// channel name for deterministic priority ties.
+func channelsForModelLocked(model string) []*config.ChannelConfig {
 	names := make([]string, 0, len(manager.channels))
 	for name := range manager.channels {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	result := make([]*config.ChannelConfig, 0)
+	if model == "" {
+		return result
+	}
 	for _, name := range names {
 		ch := manager.channels[name]
-		if ch.APIKey == apiKey {
-			return ch, nil, ch.Name
+		for _, m := range ch.Models {
+			if m == model {
+				result = append(result, ch)
+				break
+			}
 		}
 	}
-
-	// No match - return default channel, no API key config
-	return manager.channels[manager.defaultChannel], nil, ""
+	return result
 }
 
 // resolveChannelForModel determines which channel to use based on model
@@ -249,19 +343,8 @@ func getChannelForModel(model string) *config.ChannelConfig {
 // getChannelForModelLocked is the lock-free implementation of getChannelForModel.
 // Caller must hold manager.mu.
 func getChannelForModelLocked(model string) *config.ChannelConfig {
-	// Sort channels by name for deterministic order
-	names := make([]string, 0, len(manager.channels))
-	for name := range manager.channels {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		ch := manager.channels[name]
-		for _, m := range ch.Models {
-			if m == model {
-				return ch
-			}
-		}
+	if chs := channelsForModelLocked(model); len(chs) > 0 {
+		return chs[0]
 	}
 	return nil
 }

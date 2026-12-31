@@ -1,0 +1,460 @@
+package relay
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/llm-proxy/channel"
+	"github.com/llm-proxy/config"
+	"github.com/llm-proxy/dto"
+	"github.com/llm-proxy/logger"
+	"github.com/llm-proxy/proxy"
+)
+
+// handleResponsesAutoDetect tries passthrough first, falls back to protocol conversion.
+func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string, startTime time.Time) error {
+	// Parse model from body for cache lookup
+	model := bodyModel
+	if model == "" {
+		var m struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(body, &m) == nil && m.Model != "" {
+			model = m.Model
+		}
+	}
+	upstreamModel := channel.ResolveModelAlias(model)
+
+	// Check passthrough mode
+	if ch.Passthrough == "always" {
+		debugLog("[RESPONSES DETECT] passthrough=always for %s:%s", ch.Name, upstreamModel)
+		return doResponsesPassthrough(c, info, body, ch, model)
+	}
+	if ch.Passthrough == "never" {
+		debugLog("[RESPONSES DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
+		info.LastUpstreamStatusCode = 0
+		info.RetryAfter = 0
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
+	}
+
+	// Check cache
+	supported, known := supportsResponses(ch.Name, upstreamModel)
+	if known {
+		if supported {
+			debugLog("[RESPONSES DETECT] cache hit: passthrough for %s:%s", ch.Name, upstreamModel)
+			return doResponsesPassthrough(c, info, body, ch, model)
+		}
+		debugLog("[RESPONSES DETECT] cache hit: convert for %s:%s", ch.Name, upstreamModel)
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
+	}
+
+	// Unknown: try passthrough first
+	debugLog("[RESPONSES DETECT] trying passthrough for %s:%s", ch.Name, upstreamModel)
+	err := doResponsesPassthrough(c, info, body, ch, model)
+	if err == nil {
+		// Only a successful response proves native support; auth/rate-limit/5xx
+		// errors were already forwarded to the client and say nothing about it.
+		if info.LastUpstreamStatusCode == http.StatusOK {
+			markResponsesSupport(ch.Name, upstreamModel, true)
+			logger.Request(info.RequestID).Info("model supports native Responses API",
+				logger.Fields{"model": upstreamModel, "channel": ch.Name})
+		}
+		return nil
+	}
+
+	// Passthrough failed — check if it's a "not supported" error
+	if !isResponsesUnsupportedError(info.LastUpstreamStatusCode) {
+		// Other errors (network, timeout, etc.) — don't cache, just return
+		return err
+	}
+
+	// Upstream doesn't support Responses — mark and fall back to conversion
+	markResponsesSupport(ch.Name, upstreamModel, false)
+	logger.Request(info.RequestID).Info("model does not support Responses API, using conversion",
+		logger.Fields{"model": upstreamModel, "channel": ch.Name})
+	info.LastUpstreamStatusCode = 0
+	info.RetryAfter = 0
+	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
+}
+
+// responsesConversionAdaptor returns a dedicated adaptor for Responses conversion
+// when the upstream channel speaks a non-OpenAI format.
+func responsesConversionAdaptor(ch *config.ChannelConfig) Adaptor {
+	if ch != nil && ch.Format == "claude" {
+		return &ResponsesToClaudeAdaptor{}
+	}
+	return nil
+}
+
+// doResponsesPassthrough sends a Responses request directly to upstream without conversion.
+func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
+	adaptor := &ResponsesPassthroughAdaptor{}
+	info.APIKey = ch.APIKey
+	info.BaseURL = ch.BaseURL
+	info.ChannelName = ch.Name
+	info.CustomHeaders = ch.Headers
+	info.Format = "responses"
+	defer func() {
+		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
+
+	convertedReq, err := adaptor.ConvertRequest(c, info, body)
+	if err != nil {
+		return err
+	}
+
+	reqJSON, err := json.Marshal(convertedReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
+	if rules := paramOverrideRules(); len(rules) > 0 {
+		reqBody := make(map[string]any)
+		if json.Unmarshal(reqJSON, &reqBody) == nil {
+			reqBody = ApplyParamOverride(reqBody, rules)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
+		}
+	}
+
+	debugUpstreamBody := string(reqJSON)
+	if len(debugUpstreamBody) > 1000 {
+		debugUpstreamBody = debugUpstreamBody[:1000] + "..."
+	}
+	upstreamURL, _ := adaptor.GetRequestURL(info)
+	debugLog("[PASSTHROUGH REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+
+	reader := bytes.NewReader(reqJSON)
+	resp, err := adaptor.DoRequest(c, info, reader)
+	if err != nil {
+		return err
+	}
+	httpResp := resp.(*http.Response)
+	info.LastUpstreamStatusCode = httpResp.StatusCode
+
+	// Check if upstream returned an error indicating Responses not supported
+	if isResponsesUnsupportedError(httpResp.StatusCode) {
+		bodyBytes, _ := io.ReadAll(httpResp.Body)
+		httpResp.Body.Close()
+		debugLog("[PASSTHROUGH] upstream returned %d, falling back: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
+
+	// Retryable failures should fail over to another channel instead of
+	// immediately surfacing a transient upstream error.
+	if shouldRetryStatus(httpResp.StatusCode) {
+		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		bodyBytes, _ := io.ReadAll(httpResp.Body)
+		httpResp.Body.Close()
+		debugLog("[PASSTHROUGH] retryable upstream status %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
+
+	// Other HTTP errors — pass through to client
+	if httpResp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(httpResp.Body)
+		httpResp.Body.Close()
+		info.LastUpstreamStatusCode = httpResp.StatusCode
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(bodyBytes), "type": "upstream_error"}})
+		return nil
+	}
+
+	// Success — forward response to client
+	if info.IsStream {
+		if streamErr := adaptor.streamPassthrough(c, httpResp, info); streamErr != nil {
+			return streamErr
+		}
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		return nil
+	}
+
+	bodyBytes, err := io.ReadAll(httpResp.Body)
+	httpResp.Body.Close()
+	if err != nil {
+		return err
+	}
+	var result any
+	if json.Unmarshal(bodyBytes, &result) == nil {
+		if r, ok := result.(map[string]any); ok {
+			if usage, ok := r["usage"].(map[string]any); ok {
+				if v, ok := usage["input_tokens"].(float64); ok {
+					info.InputTokens = int(v)
+				} else if v, ok := usage["input_tokens"].(int); ok {
+					info.InputTokens = v
+				}
+				if v, ok := usage["output_tokens"].(float64); ok {
+					info.OutputTokens = int(v)
+				} else if v, ok := usage["output_tokens"].(int); ok {
+					info.OutputTokens = v
+				}
+			}
+		}
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		c.JSON(httpResp.StatusCode, result)
+		return nil
+	}
+	// Fallback: return raw body
+	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	c.Data(httpResp.StatusCode, "application/json", bodyBytes)
+	return nil
+}
+
+// handleCompactAutoDetect tries passthrough first for /responses/compact, falls back to conversion.
+func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) error {
+	model := bodyModel
+	if model == "" {
+		var m struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(body, &m) == nil && m.Model != "" {
+			model = m.Model
+		}
+	}
+	upstreamModel := channel.ResolveModelAlias(model)
+
+	// Check passthrough mode
+	if ch.Passthrough == "always" {
+		debugLog("[COMPACT DETECT] passthrough=always for %s:%s", ch.Name, upstreamModel)
+		return doCompactPassthrough(c, info, body, ch, model)
+	}
+	if ch.Passthrough == "never" {
+		debugLog("[COMPACT DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
+		return doCompactConversion(c, info, body, ch, model)
+	}
+
+	// Check cache
+	supported, known := supportsCompact(ch.Name, upstreamModel)
+	if known {
+		if supported {
+			debugLog("[COMPACT DETECT] cache hit: passthrough for %s:%s", ch.Name, upstreamModel)
+			return doCompactPassthrough(c, info, body, ch, model)
+		}
+		debugLog("[COMPACT DETECT] cache hit: convert for %s:%s", ch.Name, upstreamModel)
+		return doCompactConversion(c, info, body, ch, model)
+	}
+
+	// Unknown: try passthrough first
+	debugLog("[COMPACT DETECT] trying passthrough for %s:%s", ch.Name, upstreamModel)
+	err := doCompactPassthrough(c, info, body, ch, model)
+	if err == nil {
+		markCompactSupport(ch.Name, upstreamModel, true)
+		logger.Request(info.RequestID).Info("model supports native compact endpoint",
+			logger.Fields{"model": upstreamModel, "channel": ch.Name})
+		return nil
+	}
+
+	// Passthrough failed — check if it's a "not supported" or upstream routing error
+	// For compact, we're more aggressive with fallback since it's a newer endpoint
+	// and upstream support varies. Any HTTP error (not just 400/404/405) should trigger conversion.
+	if info.LastUpstreamStatusCode >= 400 {
+		if shouldRetryStatus(info.LastUpstreamStatusCode) && !isResponsesUnsupportedError(info.LastUpstreamStatusCode) {
+			return err
+		}
+		status := info.LastUpstreamStatusCode
+		markCompactSupport(ch.Name, upstreamModel, false)
+		logger.Request(info.RequestID).Info("model does not support compact endpoint, using conversion",
+			logger.Fields{"model": upstreamModel, "channel": ch.Name, "status": status})
+		info.LastUpstreamStatusCode = 0
+		info.RetryAfter = 0
+		return doCompactConversion(c, info, body, ch, model)
+	}
+
+	// Non-HTTP errors (network, timeout, etc.) — don't cache, just return
+	return err
+}
+
+// doCompactPassthrough sends a compact request directly to upstream without conversion.
+// Returns a non-nil error for any HTTP error so the caller can decide whether to fall back.
+func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
+	adaptor := &ResponsesCompactAdaptor{}
+	info.APIKey = ch.APIKey
+	info.BaseURL = ch.BaseURL
+	info.ChannelName = ch.Name
+	info.CustomHeaders = ch.Headers
+	info.Format = "responses_compact"
+	defer func() {
+		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
+
+	convertedReq, err := adaptor.ConvertRequest(c, info, body)
+	if err != nil {
+		return err
+	}
+
+	reqJSON, err := json.Marshal(convertedReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
+	if rules := paramOverrideRules(); len(rules) > 0 {
+		reqBody := make(map[string]any)
+		if json.Unmarshal(reqJSON, &reqBody) == nil {
+			reqBody = ApplyParamOverride(reqBody, rules)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
+		}
+	}
+
+	debugUpstreamBody := string(reqJSON)
+	if len(debugUpstreamBody) > 1000 {
+		debugUpstreamBody = debugUpstreamBody[:1000] + "..."
+	}
+	upstreamURL, _ := adaptor.GetRequestURL(info)
+	debugLog("[COMPACT REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+
+	reader := bytes.NewReader(reqJSON)
+	resp, err := adaptor.DoRequest(c, info, reader)
+	if err != nil {
+		return err
+	}
+	httpResp := resp.(*http.Response)
+	info.LastUpstreamStatusCode = httpResp.StatusCode
+
+	// Any HTTP error — return error so caller can fall back to conversion
+	if httpResp.StatusCode != http.StatusOK {
+		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		bodyBytes, _ := io.ReadAll(httpResp.Body)
+		httpResp.Body.Close()
+		debugLog("[COMPACT] upstream returned %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
+
+	// Success — forward response to client
+	result, err := adaptor.DoResponse(c, httpResp, info)
+	if err != nil {
+		return err
+	}
+	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	c.JSON(http.StatusOK, result)
+	return nil
+}
+
+// doCompactConversion converts a compact request to Chat Completions format, sends it upstream,
+// and converts the response back to compact format.
+func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
+	// Parse compact request
+	var compactReq dto.OpenAIResponsesCompactRequest
+	if err := json.Unmarshal(body, &compactReq); err != nil {
+		return fmt.Errorf("failed to parse compact request: %w", err)
+	}
+
+	info.OriginModel = compactReq.Model
+	info.UpstreamModel = channel.ResolveModelAlias(compactReq.Model)
+	info.APIKey = ch.APIKey
+	info.BaseURL = ch.BaseURL
+	info.ChannelName = ch.Name
+	info.CustomHeaders = ch.Headers
+	defer func() {
+		logRelayResponse(info, &ResponsesCompactAdaptor{}, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
+
+	// Convert compact → chat
+	chatReq, err := CompactRequestToChatRequest(&compactReq)
+	if err != nil {
+		return fmt.Errorf("failed to convert compact to chat: %w", err)
+	}
+	chatReq.Model = info.UpstreamModel
+
+	reqJSON, err := json.Marshal(chatReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
+
+	// Apply param override
+	if rules := paramOverrideRules(); len(rules) > 0 {
+		reqBody := make(map[string]any)
+		if json.Unmarshal(reqJSON, &reqBody) == nil {
+			reqBody = ApplyParamOverride(reqBody, rules)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
+		}
+	}
+
+	debugBody := string(reqJSON)
+	if len(debugBody) > 1000 {
+		debugBody = debugBody[:1000] + "..."
+	}
+	debugLog("[COMPACT CONVERT] url=%s/v1/chat/completions, body=%s", ch.BaseURL, debugBody)
+
+	// Build URL
+	upstreamURL := ch.BaseURL
+	if strings.HasSuffix(upstreamURL, "/v1") {
+		upstreamURL += "/chat/completions"
+	} else {
+		upstreamURL += "/v1/chat/completions"
+	}
+
+	// Send request
+	httpReq, err := newUpstreamRequest(c, "POST", upstreamURL, bytes.NewReader(reqJSON))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+ch.APIKey)
+	for k, v := range ch.Headers {
+		httpReq.Header.Set(k, v)
+	}
+
+	client := proxy.GetClientWithTimeout(getRequestTimeout())
+	httpResp, err := client.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer httpResp.Body.Close()
+	info.LastUpstreamStatusCode = httpResp.StatusCode
+
+	// Check for retry trigger
+	if shouldRetry(httpResp) {
+		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		respBody, _ := io.ReadAll(httpResp.Body)
+		logger.Request(info.RequestID).Warn("compact retry trigger",
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(respBody), 200)})
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
+
+	respBody, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return err
+	}
+
+	if httpResp.StatusCode != http.StatusOK {
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(respBody), "type": "upstream_error"}})
+		return nil
+	}
+
+	// Parse chat response
+	var chatResp map[string]any
+	if err := json.Unmarshal(respBody, &chatResp); err != nil {
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		c.Data(httpResp.StatusCode, "application/json", respBody)
+		return nil
+	}
+
+	// Convert chat → compact response
+	compactResp, err := ChatResponseToCompactResponse(chatResp, info.OriginModel)
+	if err != nil {
+		return fmt.Errorf("failed to convert chat to compact: %w", err)
+	}
+
+	// Extract usage
+	if compactResp.Usage != nil {
+		info.InputTokens = compactResp.Usage.InputTokens
+		info.OutputTokens = compactResp.Usage.OutputTokens
+	}
+
+	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	c.JSON(http.StatusOK, compactResp)
+	return nil
+}

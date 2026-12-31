@@ -21,15 +21,19 @@ type Config struct {
 	ParamOverride   []ParamOverrideRule  `yaml:"param_override"`
 	HealthCheck     HealthCheckConfig    `yaml:"health_check"`
 	CircuitBreaker  CircuitBreakerConfig `yaml:"circuit_breaker"`
+	Routing         RoutingConfig        `yaml:"routing"`
 	Log             LogConfig            `yaml:"log"`
 }
 
 type ServerConfig struct {
-	Port      int       `yaml:"port"`
-	TLS       TLSConfig `yaml:"tls"`
-	Timeout   string    `yaml:"timeout"`    // request timeout for upstream, e.g. "30s", "0" to disable
-	VerifySSL *bool     `yaml:"verify_ssl"` // verify upstream TLS certificate, default true
-	AdminKey  string    `yaml:"admin_key"`  // if set, protects /usage and /health/channels endpoints
+	Port            int       `yaml:"port"`
+	TLS             TLSConfig `yaml:"tls"`
+	Timeout         string    `yaml:"timeout"`          // request timeout for upstream, e.g. "30s", "0" to disable
+	VerifySSL       *bool     `yaml:"verify_ssl"`       // verify upstream TLS certificate, default true
+	AdminKey        string    `yaml:"admin_key"`        // if set, protects admin and metrics endpoints where required
+	ShutdownTimeout string    `yaml:"shutdown_timeout"` // graceful shutdown wait, default "30s"
+	WatchConfig     *bool     `yaml:"watch_config"`     // poll config file and reload on change (default true; SIGHUP always reloads)
+	WatchInterval   string    `yaml:"watch_interval"`   // config file poll interval, default "5s"
 }
 
 type TLSConfig struct {
@@ -38,21 +42,28 @@ type TLSConfig struct {
 }
 
 type ChannelConfig struct {
-	Name        string            `yaml:"name"`
-	APIKey      string            `yaml:"api_key"`
-	BaseURL     string            `yaml:"base_url"`
-	Format      string            `yaml:"format"` // "openai", "claude", "gemini"
-	Models      []string          `yaml:"models"`
-	Headers     map[string]string `yaml:"headers"`     // custom request headers forwarded to upstream
-	Passthrough string            `yaml:"passthrough"` // "auto", "always", "never"
+	Name          string            `yaml:"name"`
+	APIKey        string            `yaml:"api_key"`
+	BaseURL       string            `yaml:"base_url"`
+	Format        string            `yaml:"format"` // "openai", "claude", "gemini"
+	Models        []string          `yaml:"models"`
+	Headers       map[string]string `yaml:"headers"`        // custom request headers forwarded to upstream
+	Passthrough   string            `yaml:"passthrough"`    // "auto", "always", "never"
+	Weight        int               `yaml:"weight"`         // load-balancing weight, default 1
+	Priority      int               `yaml:"priority"`       // higher priority channels are tried first
+	MaxConcurrent int               `yaml:"max_concurrent"` // max in-flight requests, 0 = unlimited
 }
 
 type APIKeyConfig struct {
-	Key      string              `yaml:"key"`
-	Name     string              `yaml:"name"`     // human-readable name for logging
-	Allowed  []string            `yaml:"allowed"`  // allowed models (empty = all allowed)
-	Denied   []string            `yaml:"denied"`   // denied models
-	Channels map[string][]string `yaml:"channels"` // model pattern -> channel name mapping (optional, all channels by default)
+	Key               string              `yaml:"key"`
+	Name              string              `yaml:"name"`                // human-readable name for logging
+	Allowed           []string            `yaml:"allowed"`             // allowed models (empty = all allowed)
+	Denied            []string            `yaml:"denied"`              // denied models
+	Channels          map[string][]string `yaml:"channels"`            // model pattern -> channel name mapping (optional, all channels by default)
+	RPM               int                 `yaml:"rpm"`                 // max requests per minute, 0 = unlimited
+	TPM               int                 `yaml:"tpm"`                 // max tokens per minute, 0 = unlimited
+	DailyTokenQuota   int                 `yaml:"daily_token_quota"`   // max tokens per calendar day, 0 = unlimited
+	MonthlyTokenQuota int                 `yaml:"monthly_token_quota"` // max tokens per calendar month, 0 = unlimited
 }
 
 type ProxyConfig struct {
@@ -70,9 +81,14 @@ type StatsConfig struct {
 }
 
 type RetryConfig struct {
-	Enabled     bool  `yaml:"enabled"`
-	MaxAttempts int   `yaml:"max_attempts"`
-	StatusCodes []int `yaml:"status_codes"`
+	Enabled           bool    `yaml:"enabled"`
+	MaxAttempts       int     `yaml:"max_attempts"`
+	StatusCodes       []int   `yaml:"status_codes"`
+	InitialBackoff    string  `yaml:"initial_backoff"`     // default "500ms"
+	MaxBackoff        string  `yaml:"max_backoff"`         // default "10s"
+	Multiplier        float64 `yaml:"multiplier"`          // default 2
+	Jitter            float64 `yaml:"jitter"`              // 0..1 fraction of delay, default 0.2
+	RespectRetryAfter *bool   `yaml:"respect_retry_after"` // honor Retry-After header, default true
 }
 
 type ParamOverrideRule struct {
@@ -94,6 +110,10 @@ type CircuitBreakerConfig struct {
 	FailThreshold int    `yaml:"fail_threshold"` // consecutive failures to trip, default 5
 	Timeout       string `yaml:"timeout"`        // how long to stay open, e.g. "30s"
 	HalfOpenMax   int    `yaml:"half_open_max"`  // requests allowed in half-open state, default 1
+}
+
+type RoutingConfig struct {
+	Strategy string `yaml:"strategy"` // priority, weighted, round_robin, least_connections, random
 }
 
 type LogConfig struct {
@@ -183,6 +203,44 @@ func (cfg *Config) Validate() error {
 	}
 	if err := validateDuration("circuit_breaker.timeout", cfg.CircuitBreaker.Timeout, false); err != nil {
 		return err
+	}
+	if err := validateDuration("server.shutdown_timeout", cfg.Server.ShutdownTimeout, false); err != nil {
+		return err
+	}
+	if err := validateDuration("server.watch_interval", cfg.Server.WatchInterval, false); err != nil {
+		return err
+	}
+	switch cfg.Routing.Strategy {
+	case "", "priority", "weighted", "round_robin", "least_connections", "random":
+	default:
+		return fmt.Errorf("routing.strategy %q is not supported", cfg.Routing.Strategy)
+	}
+	for i := range cfg.Channels {
+		ch := &cfg.Channels[i]
+		if ch.Weight < 0 {
+			return fmt.Errorf("channel %q: weight must not be negative", ch.Name)
+		}
+		if ch.MaxConcurrent < 0 {
+			return fmt.Errorf("channel %q: max_concurrent must not be negative", ch.Name)
+		}
+	}
+	for i := range cfg.APIKeys {
+		ak := &cfg.APIKeys[i]
+		if ak.RPM < 0 || ak.TPM < 0 || ak.DailyTokenQuota < 0 || ak.MonthlyTokenQuota < 0 {
+			return fmt.Errorf("api_keys[%d]: rate limits and quotas must not be negative", i)
+		}
+	}
+	if err := validateDuration("retry.initial_backoff", cfg.Retry.InitialBackoff, true); err != nil {
+		return err
+	}
+	if err := validateDuration("retry.max_backoff", cfg.Retry.MaxBackoff, true); err != nil {
+		return err
+	}
+	if cfg.Retry.Multiplier < 0 {
+		return fmt.Errorf("retry.multiplier must not be negative")
+	}
+	if cfg.Retry.Jitter < 0 || cfg.Retry.Jitter > 1 {
+		return fmt.Errorf("retry.jitter must be between 0 and 1")
 	}
 	if cfg.Proxy.Enabled {
 		if cfg.Proxy.Type != "" && cfg.Proxy.Type != "socks5" {

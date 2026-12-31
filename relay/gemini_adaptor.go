@@ -253,6 +253,29 @@ func (a *GeminiToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 				result.Stop = stops
 			}
 		}
+		if seed, ok := genCfg["seed"].(float64); ok {
+			s := int64(seed)
+			result.Seed = &s
+		}
+		if fp, ok := genCfg["frequencyPenalty"].(float64); ok {
+			result.FrequencyPenalty = &fp
+		}
+		if pp, ok := genCfg["presencePenalty"].(float64); ok {
+			result.PresencePenalty = &pp
+		}
+		if lp, ok := genCfg["responseLogprobs"].(bool); ok {
+			result.Logprobs = &lp
+		}
+		if tl, ok := genCfg["logprobs"].(float64); ok {
+			n := int(tl)
+			result.TopLogprobs = &n
+		}
+		if rf := geminiGenerationConfigToResponseFormat(genCfg); rf != nil {
+			result.ResponseFormat = rf
+		}
+	}
+	if tc, ok := geminiReq["thinkingConfig"].(map[string]any); ok {
+		result.ReasoningEffort = geminiThinkingToReasoningEffort(tc)
 	}
 	result.MaxTokens = &maxTokens
 
@@ -318,9 +341,63 @@ func (a *GeminiToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 	if info.IsStream {
 		stream := true
 		result.Stream = &stream
+		result.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
 	}
 
 	return result, nil
+}
+
+// geminiGenerationConfigToResponseFormat maps Gemini responseMimeType and
+// responseSchema to the OpenAI response_format representation.
+func geminiGenerationConfigToResponseFormat(genCfg map[string]any) any {
+	mime, _ := genCfg["responseMimeType"].(string)
+	switch mime {
+	case "application/json":
+		if schema, ok := genCfg["responseSchema"]; ok && schema != nil {
+			return map[string]any{
+				"type": "json_schema",
+				"json_schema": map[string]any{
+					"name":   "response",
+					"schema": schema,
+					"strict": true,
+				},
+			}
+		}
+		return map[string]any{"type": "json_object"}
+	}
+	return nil
+}
+
+// geminiThinkingToReasoningEffort maps Gemini thinkingConfig to reasoning_effort.
+func geminiThinkingToReasoningEffort(tc map[string]any) string {
+	if level, ok := tc["thinkingLevel"].(string); ok {
+		switch strings.ToLower(level) {
+		case "none", "minimal":
+			return "none"
+		case "low":
+			return "low"
+		case "medium":
+			return "medium"
+		case "high":
+			return "high"
+		}
+	}
+	if budget, ok := tc["thinkingBudget"].(float64); ok {
+		switch {
+		case budget <= 0:
+			return "none"
+		case budget < 2048:
+			return "low"
+		case budget < 8192:
+			return "medium"
+		default:
+			return "high"
+		}
+	}
+	if include, ok := tc["includeThoughts"].(bool); ok && include {
+		return "medium"
+	}
+	return ""
 }
 
 func (a *GeminiToOpenAIAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
@@ -328,7 +405,7 @@ func (a *GeminiToOpenAIAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

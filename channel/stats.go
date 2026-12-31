@@ -33,6 +33,7 @@ type StatsManager struct {
 	interval     time.Duration
 	countTrigger int
 	stopCh       chan struct{}
+	stopOnce     sync.Once
 	startTime    time.Time
 	periodStart  time.Time
 }
@@ -48,7 +49,7 @@ func InitStats(cfg config.StatsConfig) {
 	statsManager = nil
 	statsManagerMu.Unlock()
 	if old != nil {
-		close(old.stopCh)
+		old.stopOnce.Do(func() { close(old.stopCh) })
 	}
 
 	if !cfg.Enabled {
@@ -76,6 +77,56 @@ func InitStats(cfg config.StatsConfig) {
 
 	if sm.interval > 0 {
 		go sm.runTicker()
+	}
+}
+
+// StopStats stops the background stats ticker without discarding accumulated
+// in-memory statistics. Used during graceful shutdown.
+func StopStats() {
+	statsManagerMu.Lock()
+	old := statsManager
+	statsManager = nil
+	statsManagerMu.Unlock()
+	if old != nil {
+		old.stopOnce.Do(func() { close(old.stopCh) })
+	}
+}
+
+// StatsSnapshot returns a copy of the in-memory stats manager state.
+func StatsSnapshot() map[string]any {
+	sm := getStatsManager()
+	if sm == nil {
+		return nil
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	keys := make([]string, 0, len(sm.keyStats))
+	for name := range sm.keyStats {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	result := make([]map[string]any, 0, len(keys))
+	for _, name := range keys {
+		ks := sm.keyStats[name]
+		models := make(map[string]any, len(ks.ModelStats))
+		for model, ms := range ks.ModelStats {
+			models[model] = map[string]any{
+				"requests":      ms.Requests,
+				"input_tokens":  ms.InputTokens,
+				"output_tokens": ms.OutputTokens,
+			}
+		}
+		result = append(result, map[string]any{
+			"name":          ks.Name,
+			"requests":      ks.Requests,
+			"input_tokens":  ks.InputTokens,
+			"output_tokens": ks.OutputTokens,
+			"models":        models,
+		})
+	}
+	return map[string]any{
+		"uptime_seconds": int64(time.Since(sm.startTime).Seconds()),
+		"keys":           result,
 	}
 }
 

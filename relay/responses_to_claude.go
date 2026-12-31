@@ -63,7 +63,7 @@ func (a *ResponsesToClaudeAdaptor) DoRequest(c *gin.Context, info *RelayInfo, re
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
@@ -690,10 +690,14 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 							textType, _ := m["type"].(string)
 							if textType == "input_text" || textType == "output_text" || textType == "text" {
 								if t, ok := m["text"].(string); ok && t != "" {
-									parts = append(parts, map[string]any{
+									block := map[string]any{
 										"type": "text",
 										"text": t,
-									})
+									}
+									if cc, ok := m["cache_control"].(map[string]any); ok {
+										block["cache_control"] = cc
+									}
+									parts = append(parts, block)
 								}
 							} else if textType == "input_image" || textType == "image_url" {
 								if img := responsesImageToClaudeBlock(m); img != nil {

@@ -43,6 +43,7 @@ type RelayInfo struct {
 	FirstTokenTime         time.Time
 	FirstTokenRecorded     bool
 	FirstTokenLatency      time.Duration
+	RetryAfter             time.Duration // parsed Retry-After from the last upstream response
 }
 
 // SSE event structs to maintain correct field order in JSON output.

@@ -4,12 +4,13 @@ import "encoding/json"
 
 // OpenAIMessage represents a message in OpenAI format
 type OpenAIMessage struct {
-	Role             string     `json:"role"`
-	Content          any        `json:"content"`
-	Name             string     `json:"name,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Role             string        `json:"role"`
+	Content          any           `json:"content"`
+	Name             string        `json:"name,omitempty"`
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID       string        `json:"tool_call_id,omitempty"`
+	CacheControl     *CacheControl `json:"cache_control,omitempty"`
 }
 
 // ToolCall represents a tool call in OpenAI format
@@ -36,10 +37,25 @@ type OpenAIChatRequest struct {
 	TopK                *int            `json:"top_k,omitempty"`
 	N                   *int            `json:"n,omitempty"`
 	Stream              *bool           `json:"stream,omitempty"`
+	StreamOptions       *StreamOptions  `json:"stream_options,omitempty"`
 	Stop                interface{}     `json:"stop,omitempty"`
 	Tools               []OpenAITool    `json:"tools,omitempty"`
 	ToolChoice          interface{}     `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
+	ResponseFormat      any             `json:"response_format,omitempty"`
+	Logprobs            *bool           `json:"logprobs,omitempty"`
+	TopLogprobs         *int            `json:"top_logprobs,omitempty"`
+	Seed                *int64          `json:"seed,omitempty"`
+	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
+	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
+	User                string          `json:"user,omitempty"`
+	ServiceTier         string          `json:"service_tier,omitempty"`
+}
+
+// StreamOptions controls OpenAI streaming extensions.
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage,omitempty"`
 }
 
 // OpenAITool represents a tool in OpenAI format
@@ -54,6 +70,7 @@ type FunctionRequest struct {
 	Description string `json:"description,omitempty"`
 	Name        string `json:"name"`
 	Parameters  any    `json:"parameters,omitempty"`
+	Strict      *bool  `json:"strict,omitempty"`
 }
 
 // CacheControl represents cache control settings
@@ -148,14 +165,15 @@ type ResponsesReasoning struct {
 
 // OpenAIResponsesResponse represents an OpenAI Responses API response.
 type OpenAIResponsesResponse struct {
-	ID        string            `json:"id"`
-	Object    string            `json:"object"`
-	CreatedAt int               `json:"created_at"`
-	Status    string            `json:"status"`
-	Model     string            `json:"model"`
-	Output    []ResponsesOutput `json:"output"`
-	Usage     *ResponsesUsage   `json:"usage"`
-	Error     any               `json:"error,omitempty"`
+	ID                string            `json:"id"`
+	Object            string            `json:"object"`
+	CreatedAt         int               `json:"created_at"`
+	Status            string            `json:"status"`
+	Model             string            `json:"model"`
+	Output            []ResponsesOutput `json:"output"`
+	Usage             *ResponsesUsage   `json:"usage"`
+	Error             any               `json:"error,omitempty"`
+	IncompleteDetails any               `json:"incomplete_details,omitempty"`
 }
 
 // ResponsesOutput represents an output item in Responses API.

@@ -84,7 +84,7 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 	rl.Info("relay request", fields)
 
 	// Also write audit log
-	if globalCfg != nil && globalCfg.Log.AuditFile != "" {
+	if currentConfig() != nil && currentConfig().Log.AuditFile != "" {
 		writeAuditLog(info, statusCode, duration, err)
 	}
 }
@@ -109,7 +109,7 @@ func writeAuditLog(info *RelayInfo, statusCode int, duration time.Duration, err 
 	if err != nil {
 		entry.Error = err.Error()
 	}
-	_ = logger.WriteAudit(entry, globalCfg.Log.AuditFile)
+	_ = logger.WriteAudit(entry, currentConfig().Log.AuditFile)
 }
 
 // maskAPIKey redacts an API key so raw credentials never appear in logs.

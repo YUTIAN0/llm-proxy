@@ -1,0 +1,548 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/llm-proxy/channel"
+	"github.com/llm-proxy/config"
+	"github.com/llm-proxy/logger"
+	"github.com/llm-proxy/metrics"
+	"github.com/llm-proxy/proxy"
+	"github.com/llm-proxy/relay/constant"
+)
+
+func isNonChatPassthroughMode(mode int) bool {
+	switch mode {
+	case constant.RelayModeCompletions,
+		constant.RelayModeEmbeddings,
+		constant.RelayModeModerations,
+		constant.RelayModeImagesGenerations,
+		constant.RelayModeImagesEdits,
+		constant.RelayModeEdits,
+		constant.RelayModeAudioSpeech,
+		constant.RelayModeAudioTranscription,
+		constant.RelayModeAudioTranslation,
+		constant.RelayModeRerank:
+		return true
+	}
+	return false
+}
+
+type multipartPart struct {
+	header map[string][]string
+	data   []byte
+}
+
+// extractAndRewriteModel pulls the model field from a JSON or multipart body
+// and, when it resolves to an alias, rewrites it while preserving every other
+// field and file part.
+func extractAndRewriteModel(body []byte, contentType string) (model string, outBody []byte, outContentType string, err error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var req map[string]any
+		if err := json.Unmarshal(body, &req); err != nil {
+			return "", body, contentType, err
+		}
+		model, _ = req["model"].(string)
+		resolved := channel.ResolveModelAlias(model)
+		if model != "" && resolved != model {
+			req["model"] = resolved
+			b, err := json.Marshal(req)
+			if err != nil {
+				return model, body, contentType, err
+			}
+			return model, b, contentType, nil
+		}
+		return model, body, contentType, nil
+	}
+
+	mediaType, params, parseErr := mime.ParseMediaType(contentType)
+	if parseErr != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
+		outContentType = contentType
+		if outContentType == "" {
+			outContentType = "application/json"
+		}
+		return "", body, outContentType, nil
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	var parts []multipartPart
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", body, contentType, err
+		}
+		data, err := io.ReadAll(part)
+		part.Close()
+		if err != nil {
+			return "", body, contentType, err
+		}
+		if part.FormName() == "model" && model == "" {
+			model = strings.TrimSpace(string(data))
+		}
+		header := make(map[string][]string, len(part.Header))
+		for k, v := range part.Header {
+			header[k] = append([]string(nil), v...)
+		}
+		parts = append(parts, multipartPart{header: header, data: data})
+	}
+
+	resolved := channel.ResolveModelAlias(model)
+	if model == "" || resolved == model {
+		return model, body, contentType, nil
+	}
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for _, p := range parts {
+		header := make(textproto.MIMEHeader, len(p.header))
+		for k, v := range p.header {
+			header[k] = v
+		}
+		disposition := header.Get("Content-Disposition")
+		_, dispParams, _ := mime.ParseMediaType(disposition)
+		partWriter, err := writer.CreatePart(header)
+		if err != nil {
+			return model, body, contentType, err
+		}
+		data := p.data
+		if dispParams["name"] == "model" {
+			data = []byte(resolved)
+		}
+		if _, err := partWriter.Write(data); err != nil {
+			return model, body, contentType, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return model, body, contentType, err
+	}
+	return model, buf.Bytes(), writer.FormDataContentType(), nil
+}
+
+func buildPassthroughURL(baseURL, path, rawQuery string) string {
+	base := strings.TrimRight(baseURL, "/")
+	trimmedPath := path
+	switch {
+	case strings.HasSuffix(base, "/v1") && strings.HasPrefix(trimmedPath, "/v1/"):
+		trimmedPath = strings.TrimPrefix(trimmedPath, "/v1")
+	case strings.HasSuffix(base, "/v1beta") && strings.HasPrefix(trimmedPath, "/v1beta/"):
+		trimmedPath = strings.TrimPrefix(trimmedPath, "/v1beta")
+	}
+	url := base + trimmedPath
+	if rawQuery != "" {
+		url += "?" + rawQuery
+	}
+	return url
+}
+
+func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.ChannelConfig, contentType string) {
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	} else if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, name := range []string{"Accept", "OpenAI-Organization", "OpenAI-Project", "OpenAI-Beta", "Anthropic-Version", "Anthropic-Beta"} {
+		if v := c.GetHeader(name); v != "" {
+			req.Header.Set(name, v)
+		}
+	}
+	format := ch.Format
+	switch format {
+	case "claude", "claude_to_openai":
+		if ch.APIKey != "" {
+			req.Header.Set("x-api-key", ch.APIKey)
+		}
+		if req.Header.Get("Anthropic-Version") == "" {
+			req.Header.Set("anthropic-version", "2023-06-01")
+		}
+	case "gemini", "gemini_to_openai", "openai_to_gemini":
+		if ch.APIKey != "" {
+			req.Header.Set("x-goog-api-key", ch.APIKey)
+		}
+	default:
+		if ch.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+ch.APIKey)
+		}
+	}
+	for k, v := range ch.Headers {
+		req.Header.Set(k, v)
+	}
+}
+
+func parseUsageFromMap(result map[string]any) (int, int) {
+	if usage, ok := result["usage"].(map[string]any); ok {
+		in := asInt(usage["prompt_tokens"])
+		if in == 0 {
+			in = asInt(usage["input_tokens"])
+		}
+		out := asInt(usage["completion_tokens"])
+		if out == 0 {
+			out = asInt(usage["output_tokens"])
+		}
+		return in, out
+	}
+	if usage, ok := result["usageMetadata"].(map[string]any); ok {
+		return asInt(usage["promptTokenCount"]), asInt(usage["candidatesTokenCount"])
+	}
+	return 0, 0
+}
+
+func asInt(v any) int {
+	switch t := v.(type) {
+	case float64:
+		return int(t)
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case json.Number:
+		i, _ := t.Int64()
+		return int(i)
+	}
+	return 0
+}
+
+// RelayPassthroughHandler forwards non-chat OpenAI-compatible endpoints
+// (embeddings, images, audio, rerank, moderations, legacy completions) without
+// protocol conversion while applying routing, auth, retries and accounting.
+func RelayPassthroughHandler(c *gin.Context) {
+	startTime := time.Now()
+	cfg := currentConfig()
+	if cfg == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "relay not configured"})
+		return
+	}
+	metrics.IncInFlight()
+	defer metrics.DecInFlight()
+
+	path := c.Request.URL.Path
+	mode := constant.Path2RelayMode(path)
+	info := &RelayInfo{
+		Mode:      mode,
+		Format:    "openai",
+		RequestID: generateRequestID(),
+		StartTime: startTime,
+	}
+	var akConfig *config.APIKeyConfig
+	endpoint := endpointLabel(path)
+	defer func() {
+		if info.FirstTokenRecorded && !info.FirstTokenTime.IsZero() {
+			info.FirstTokenLatency = info.FirstTokenTime.Sub(startTime)
+			metrics.ObserveFirstToken(info.FirstTokenLatency)
+		}
+		metrics.ObserveRequest(endpoint, c.Writer.Status(), time.Since(startTime))
+		if info.InputTokens > 0 || info.OutputTokens > 0 {
+			metrics.AddTokens(info.ChannelName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		}
+		if akConfig != nil {
+			channel.RecordAPIKeyTokenUsage(akConfig.Key, info.InputTokens+info.OutputTokens)
+		}
+	}()
+
+	const maxBodyBytes = 64 << 20
+	if c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+	}
+	rawBody, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large or unreadable"})
+		return
+	}
+	contentType := c.GetHeader("Content-Type")
+	model, body, upstreamContentType, err := extractAndRewriteModel(rawBody, contentType)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to parse request: " + err.Error()})
+		return
+	}
+	info.OriginModel = model
+	info.UpstreamModel = channel.ResolveModelAlias(model)
+
+	clientAPIKey := extractClientAPIKey(c)
+	info.ClientAPIKey = clientAPIKey
+	if clientAPIKey != "" && !channel.IsKeyRecognized(clientAPIKey) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
+		return
+	}
+	if cfg.RequireValidKey && (clientAPIKey == "" || !channel.IsKeyRecognized(clientAPIKey)) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "API key required"})
+		return
+	}
+
+	candidates, akCfg, akName := channel.ResolveChannelCandidates(clientAPIKey, model)
+	akConfig = akCfg
+	if akName != "" {
+		info.ClientAPIKeyName = akName
+	}
+	if akConfig != nil && model != "" {
+		if err := channel.CheckAPIKeyModelPermission(akConfig, model); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	var explicitCh *config.ChannelConfig
+	if name := c.GetHeader("X-Channel"); name != "" {
+		explicitCh = channel.GetByName(name)
+	}
+	if explicitCh == nil {
+		if targetFormat := c.GetHeader("X-Target-Format"); targetFormat != "" {
+			explicitCh = channel.GetByFormat(targetFormat)
+		}
+	}
+	if explicitCh != nil {
+		rest := make([]*config.ChannelConfig, 0, len(candidates))
+		for _, ch := range candidates {
+			if ch.Name != explicitCh.Name {
+				rest = append(rest, ch)
+			}
+		}
+		candidates = append([]*config.ChannelConfig{explicitCh}, channel.OrderChannels(rest, model, cfg.Routing.Strategy)...)
+	} else {
+		if len(candidates) == 0 {
+			if def := channel.GetDefault(); def != nil {
+				candidates = []*config.ChannelConfig{def}
+			}
+		}
+		candidates = channel.OrderChannels(candidates, model, cfg.Routing.Strategy)
+	}
+	if len(candidates) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "no channel configured"})
+		return
+	}
+
+	if akConfig != nil {
+		if err := channel.CheckAPIKeyLimits(clientAPIKey, akConfig); err != nil {
+			var rlErr *channel.RateLimitError
+			if errors.As(err, &rlErr) {
+				metrics.RecordRateLimit(rlErr.Scope)
+				if rlErr.RetryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(int(math.Ceil(rlErr.RetryAfter.Seconds()))))
+				}
+			} else {
+				metrics.RecordRateLimit("api_key")
+			}
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{
+				"message": err.Error(),
+				"type":    "rate_limit_error",
+				"code":    "rate_limit_exceeded",
+			}})
+			return
+		}
+	}
+
+	if !cfg.Retry.Enabled {
+		candidates = candidates[:1]
+	}
+	maxAttempts := cfg.Retry.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	if maxAttempts > len(candidates) {
+		maxAttempts = len(candidates)
+	}
+	policy := retryPolicyFromConfig(cfg)
+
+	var lastErr error
+	allBusy := true
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if isContextCanceled(c) {
+			return
+		}
+		ch := candidates[attempt]
+		info.LastUpstreamStatusCode = 0
+		info.InputTokens = 0
+		info.OutputTokens = 0
+		info.RetryAfter = 0
+		info.ChannelName = ch.Name
+		info.APIKey = ch.APIKey
+		info.BaseURL = ch.BaseURL
+		info.CustomHeaders = ch.Headers
+
+		cb := getModelCircuitBreaker(ch.Name, model)
+		if cb != nil {
+			allowed := cb.Allow()
+			metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
+			if !allowed {
+				lastErr = fmt.Errorf("circuit breaker open for channel %s", ch.Name)
+				continue
+			}
+		}
+		if !channel.TryAcquireChannel(ch.Name) {
+			lastErr = fmt.Errorf("channel %s at max concurrency", ch.Name)
+			metrics.RecordRateLimit("channel_concurrency")
+			continue
+		}
+		allBusy = false
+
+		attemptStart := time.Now()
+		upstreamURL := buildPassthroughURL(ch.BaseURL, path, c.Request.URL.RawQuery)
+		httpReq, reqErr := newUpstreamRequest(c, c.Request.Method, upstreamURL, bytes.NewReader(body))
+		if reqErr == nil {
+			setupPassthroughHeaders(httpReq, c, ch, upstreamContentType)
+		}
+		var httpResp *http.Response
+		if reqErr == nil {
+			client := proxy.GetClientWithTimeout(getRequestTimeout())
+			httpResp, reqErr = client.Do(httpReq)
+		}
+		if reqErr != nil {
+			channel.ReleaseChannel(ch.Name)
+			if cb != nil {
+				cb.RecordFailure()
+				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
+			}
+			metrics.ObserveUpstream(ch.Name, model, 0, time.Since(attemptStart))
+			lastErr = reqErr
+			if isContextCanceled(c) || !cfg.Retry.Enabled || attempt >= maxAttempts-1 {
+				break
+			}
+			metrics.RecordRetry(ch.Name, retryReason(reqErr, 0))
+			delay := policy.delay(attempt, 0)
+			if !sleepWithContext(c.Request.Context(), delay) {
+				return
+			}
+			continue
+		}
+		info.LastUpstreamStatusCode = httpResp.StatusCode
+
+		// Retryable status: do not write to the client yet.
+		if httpResp.StatusCode >= 400 && cfg.Retry.Enabled &&
+			policy.retryableStatus(httpResp.StatusCode) && attempt < maxAttempts-1 {
+			info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+			_, _ = io.Copy(io.Discard, httpResp.Body)
+			httpResp.Body.Close()
+			channel.ReleaseChannel(ch.Name)
+			if cb != nil {
+				cb.RecordFailure()
+				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
+			}
+			metrics.ObserveUpstream(ch.Name, model, httpResp.StatusCode, time.Since(attemptStart))
+			lastErr = fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+			metrics.RecordRetry(ch.Name, strconv.Itoa(httpResp.StatusCode))
+			logger.Request(info.RequestID).Warn("passthrough retry",
+				logger.Fields{"channel": ch.Name, "status": httpResp.StatusCode})
+			if !sleepWithContext(c.Request.Context(), policy.delay(attempt, info.RetryAfter)) {
+				return
+			}
+			continue
+		}
+
+		writeErr := forwardPassthroughResponse(c, httpResp, info)
+		channel.ReleaseChannel(ch.Name)
+		metrics.ObserveUpstream(ch.Name, model, info.LastUpstreamStatusCode, time.Since(attemptStart))
+		if cb != nil {
+			if info.LastUpstreamStatusCode >= 500 {
+				cb.RecordFailure()
+			} else {
+				cb.RecordSuccess()
+			}
+			metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
+		}
+		channel.RecordStats(info.ClientAPIKeyName, model, info.InputTokens, info.OutputTokens)
+		if writeErr != nil {
+			lastErr = writeErr
+			logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), writeErr)
+			return
+		}
+		logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), nil)
+		return
+	}
+
+	if isContextCanceled(c) {
+		return
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all channels failed")
+	}
+	if !c.Writer.Written() {
+		status := http.StatusBadGateway
+		if allBusy {
+			status = http.StatusServiceUnavailable
+		}
+		c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *RelayInfo) error {
+	defer resp.Body.Close()
+	contentType := resp.Header.Get("Content-Type")
+	for _, h := range []string{"Content-Type", "Cache-Control", "X-Request-Id", "X-Accel-Buffering"} {
+		if v := resp.Header.Get(h); v != "" {
+			c.Header(h, v)
+		}
+	}
+
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		info.IsStream = true
+		c.Header("Cache-Control", "no-cache")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(resp.StatusCode)
+		flusher, _ := c.Writer.(http.Flusher)
+		buf := make([]byte, 32*1024)
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				if !info.FirstTokenRecorded {
+					info.FirstTokenTime = time.Now()
+					info.FirstTokenRecorded = true
+				}
+				if _, writeErr := c.Writer.Write(buf[:n]); writeErr != nil {
+					return writeErr
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return readErr
+			}
+		}
+		return nil
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	var parsed map[string]any
+	if json.Unmarshal(body, &parsed) == nil {
+		info.InputTokens, info.OutputTokens = parseUsageFromMap(parsed)
+	}
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	c.Data(resp.StatusCode, contentType, body)
+	return nil
+}

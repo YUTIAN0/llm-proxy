@@ -73,7 +73,10 @@ type Logger struct {
 }
 
 // global logger instance
-var global *Logger
+var (
+	global   *Logger
+	globalMu sync.RWMutex
+)
 
 // ParseSize parses a size string like "100MB" to bytes
 func ParseSize(s string) (int64, error) {
@@ -102,7 +105,15 @@ func ParseSize(s string) (int64, error) {
 	}
 }
 
-func initDefault() {
+func getGlobal() *Logger {
+	globalMu.RLock()
+	l := global
+	globalMu.RUnlock()
+	if l != nil {
+		return l
+	}
+	globalMu.Lock()
+	defer globalMu.Unlock()
 	if global == nil {
 		global = &Logger{
 			level:  LevelInfo,
@@ -110,6 +121,7 @@ func initDefault() {
 			format: "text",
 		}
 	}
+	return global
 }
 
 // Init initializes the global logger
@@ -138,14 +150,17 @@ func Init(cfg Config) error {
 		writers = append(writers, rotator)
 	}
 
-	global = &Logger{
+	newLogger := &Logger{
 		level:  parseLevel(levelName),
 		writer: io.MultiWriter(writers...),
 		format: format,
 	}
+	globalMu.Lock()
+	global = newLogger
+	globalMu.Unlock()
 
 	// Set Go's standard logger to use the same writer so existing log calls still work
-	log.SetOutput(global.writer)
+	log.SetOutput(newLogger.writer)
 	log.SetFlags(0)
 
 	return nil
@@ -201,32 +216,27 @@ func (l *Logger) log(level Level, msg string, fields Fields) {
 
 // Info logs at INFO level
 func Info(msg string, fields ...Fields) {
-	initDefault()
-	global.log(LevelInfo, msg, mergeFields(fields))
+	getGlobal().log(LevelInfo, msg, mergeFields(fields))
 }
 
 // Warn logs at WARN level
 func Warn(msg string, fields ...Fields) {
-	initDefault()
-	global.log(LevelWarn, msg, mergeFields(fields))
+	getGlobal().log(LevelWarn, msg, mergeFields(fields))
 }
 
 // Error logs at ERROR level
 func Error(msg string, fields ...Fields) {
-	initDefault()
-	global.log(LevelError, msg, mergeFields(fields))
+	getGlobal().log(LevelError, msg, mergeFields(fields))
 }
 
 // Debug logs at DEBUG level
 func Debug(msg string, fields ...Fields) {
-	initDefault()
-	global.log(LevelDebug, msg, mergeFields(fields))
+	getGlobal().log(LevelDebug, msg, mergeFields(fields))
 }
 
 // IsDebug returns true if debug logging is enabled
 func IsDebug() bool {
-	initDefault()
-	return global.level <= LevelDebug
+	return getGlobal().level <= LevelDebug
 }
 
 // mergeFields merges multiple Fields into one
@@ -248,8 +258,7 @@ func mergeFields(fields []Fields) Fields {
 
 // Request returns a RequestLogger that always includes the request ID
 func Request(reqID string) *RequestLogger {
-	initDefault()
-	return &RequestLogger{parent: global, reqID: reqID}
+	return &RequestLogger{parent: getGlobal(), reqID: reqID}
 }
 
 // RequestLogger is a logger that always includes request ID

@@ -32,6 +32,32 @@ func CovertOpenAI2Gemini(openaiReq *dto.OpenAIChatRequest) (map[string]any, erro
 	if openaiReq.N != nil && *openaiReq.N > 1 {
 		genConfig["candidateCount"] = *openaiReq.N
 	}
+	if openaiReq.TopK != nil {
+		genConfig["topK"] = *openaiReq.TopK
+	}
+	if openaiReq.Seed != nil {
+		genConfig["seed"] = *openaiReq.Seed
+	}
+	if openaiReq.FrequencyPenalty != nil {
+		genConfig["frequencyPenalty"] = *openaiReq.FrequencyPenalty
+	}
+	if openaiReq.PresencePenalty != nil {
+		genConfig["presencePenalty"] = *openaiReq.PresencePenalty
+	}
+	if openaiReq.Logprobs != nil {
+		genConfig["responseLogprobs"] = *openaiReq.Logprobs
+	}
+	if openaiReq.TopLogprobs != nil {
+		genConfig["logprobs"] = *openaiReq.TopLogprobs
+	}
+	if rf := openAIToGeminiResponseFormat(openaiReq.ResponseFormat); rf != nil {
+		for k, v := range rf {
+			genConfig[k] = v
+		}
+	}
+	if thinking := openAIReasoningToGeminiThinking(openaiReq.ReasoningEffort); thinking != nil {
+		geminiReq["thinkingConfig"] = thinking
+	}
 
 	// Stop sequences
 	if openaiReq.Stop != nil {
@@ -441,6 +467,48 @@ func parseStopSequences(stop any) []string {
 			}
 		}
 		return seqs
+	}
+	return nil
+}
+
+// openAIToGeminiResponseFormat maps OpenAI response_format to Gemini
+// generationConfig fields (responseMimeType / responseSchema).
+func openAIToGeminiResponseFormat(rf any) map[string]any {
+	m, ok := rf.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	t, _ := m["type"].(string)
+	switch t {
+	case "json_object":
+		return map[string]any{"responseMimeType": "application/json"}
+	case "json_schema":
+		out := map[string]any{"responseMimeType": "application/json"}
+		js, _ := m["json_schema"].(map[string]any)
+		if js == nil {
+			js = m
+		}
+		if schema, ok := js["schema"]; ok && schema != nil {
+			out["responseSchema"] = cleanFunctionParameters(schema)
+		}
+		return out
+	case "text":
+		return map[string]any{"responseMimeType": "text/plain"}
+	}
+	return nil
+}
+
+// openAIReasoningToGeminiThinking maps reasoning_effort to Gemini thinkingConfig.
+func openAIReasoningToGeminiThinking(effort string) map[string]any {
+	switch strings.ToLower(effort) {
+	case "none":
+		return map[string]any{"thinkingBudget": 0, "includeThoughts": false}
+	case "low":
+		return map[string]any{"thinkingBudget": 1024, "includeThoughts": true}
+	case "medium":
+		return map[string]any{"thinkingBudget": 4096, "includeThoughts": true}
+	case "high":
+		return map[string]any{"thinkingBudget": 8192, "includeThoughts": true}
 	}
 	return nil
 }

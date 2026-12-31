@@ -55,7 +55,7 @@ func (a *ResponsesCompactAdaptor) DoRequest(c *gin.Context, info *RelayInfo, req
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

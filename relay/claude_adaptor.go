@@ -83,6 +83,9 @@ func (a *ClaudeToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 		info.IsStream = true
 		stream := true
 		result.Stream = &stream
+		// Ask OpenAI-compatible upstreams to include usage in the final SSE chunk
+		// so converted Claude message_delta events can carry accurate usage.
+		result.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
 	}
 
 	if tools, ok := claudeReq["tools"].([]any); ok {
@@ -118,11 +121,21 @@ func (a *ClaudeToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 		}
 	}
 
+	// Preserve Claude metadata.user_id as OpenAI's user identifier.
+	if metadata, ok := claudeReq["metadata"].(map[string]any); ok {
+		if userID, ok := metadata["user_id"].(string); ok && userID != "" {
+			result.User = userID
+		}
+	}
+
 	// Handle thinking/reasoning parameters. Claude 4.7+ may send effort at
 	// the top level as output_config.effort rather than inside thinking.
 	if outputConfig, ok := claudeReq["output_config"].(map[string]any); ok {
 		if effort := a.resolveReasoningEffort(map[string]any{"output_config": outputConfig}, model); effort != "" {
 			result.ReasoningEffort = effort
+		}
+		if format, ok := outputConfig["format"].(map[string]any); ok {
+			result.ResponseFormat = claudeFormatToOpenAIResponseFormat(format)
 		}
 	}
 	if result.ReasoningEffort == "" {
@@ -158,18 +171,22 @@ func (a *ClaudeToOpenAIAdaptor) convertSystemMessage(system any) []dto.OpenAIMes
 			messages = append(messages, dto.OpenAIMessage{Role: "system", Content: s})
 		}
 	case []any:
-		// Multiple system messages - combine into one
+		// Multiple system messages - combine into one, preserving cache_control.
 		var texts []string
+		var cacheControl *dto.CacheControl
 		for _, item := range s {
 			if itemMap, ok := item.(map[string]any); ok {
 				if text, ok := itemMap["text"].(string); ok && text != "" {
 					texts = append(texts, text)
 				}
+				if cacheControl == nil {
+					cacheControl = parseCacheControl(itemMap["cache_control"])
+				}
 			}
 		}
 		if len(texts) > 0 {
 			combined := strings.Join(texts, "\n")
-			messages = append(messages, dto.OpenAIMessage{Role: "system", Content: combined})
+			messages = append(messages, dto.OpenAIMessage{Role: "system", Content: combined, CacheControl: cacheControl})
 		}
 	}
 
@@ -207,6 +224,7 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 	var mediaContents []dto.MediaContent
 	var toolCalls []dto.ToolCall
 	var toolResults []dto.OpenAIMessage
+	var messageCacheControl *dto.CacheControl
 
 	for _, item := range contentArray {
 		if itemMap, ok := item.(map[string]any); ok {
@@ -242,13 +260,22 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 			case "text":
 				if text, ok := itemMap["text"].(string); ok && text != "" {
 					textParts = append(textParts, text)
+					cc := parseCacheControl(itemMap["cache_control"])
+					if cc != nil && messageCacheControl == nil {
+						messageCacheControl = cc
+					}
 					mediaContents = append(mediaContents, dto.MediaContent{
-						Type: "text",
-						Text: text,
+						Type:         "text",
+						Text:         text,
+						CacheControl: cc,
 					})
 				}
 
 			case "image":
+				cc := parseCacheControl(itemMap["cache_control"])
+				if cc != nil && messageCacheControl == nil {
+					messageCacheControl = cc
+				}
 				if source, ok := itemMap["source"].(map[string]any); ok {
 					switch source["type"] {
 					case "url":
@@ -258,6 +285,7 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 								ImageURL: &dto.ImageURL{
 									URL: u,
 								},
+								CacheControl: cc,
 							})
 						}
 					default:
@@ -270,6 +298,7 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 								ImageURL: &dto.ImageURL{
 									URL: imageURL,
 								},
+								CacheControl: cc,
 							})
 						}
 					}
@@ -312,7 +341,7 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 	}
 
 	// Build the message
-	msg := dto.OpenAIMessage{Role: role}
+	msg := dto.OpenAIMessage{Role: role, CacheControl: messageCacheControl}
 
 	if len(toolCalls) > 0 {
 		msg.ToolCalls = toolCalls
@@ -321,6 +350,8 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 		} else {
 			msg.Content = ""
 		}
+	} else if messageCacheControl != nil && len(mediaContents) > 0 {
+		msg.Content = mediaContents
 	} else if len(mediaContents) > 0 {
 		msg.Content = mediaContents
 	} else if len(textParts) > 0 {
@@ -332,6 +363,46 @@ func (a *ClaudeToOpenAIAdaptor) convertClaudeMessage(msgMap map[string]any) []dt
 	}
 
 	return messages
+}
+
+func parseCacheControl(v any) *dto.CacheControl {
+	ccMap, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	cc := &dto.CacheControl{Type: "ephemeral"}
+	if t, ok := ccMap["type"].(string); ok && t != "" {
+		cc.Type = t
+	}
+	return cc
+}
+
+// claudeFormatToOpenAIResponseFormat maps Claude output_config.format to the
+// OpenAI response_format object.
+func claudeFormatToOpenAIResponseFormat(format map[string]any) any {
+	t, _ := format["type"].(string)
+	switch t {
+	case "json_object", "json":
+		return map[string]any{"type": "json_object"}
+	case "json_schema":
+		schema := format["schema"]
+		if schema == nil {
+			schema = map[string]any{"type": "object"}
+		}
+		js := map[string]any{
+			"name":   "response",
+			"schema": schema,
+		}
+		if name, ok := format["name"].(string); ok && name != "" {
+			js["name"] = name
+		}
+		if strict, ok := format["strict"].(bool); ok {
+			js["strict"] = strict
+		}
+		return map[string]any{"type": "json_schema", "json_schema": js}
+	default:
+		return nil
+	}
 }
 
 // convertToolChoice converts Claude tool_choice to OpenAI format
@@ -429,6 +500,9 @@ func (a *ClaudeToOpenAIAdaptor) convertTools(claudeTools []any) []dto.OpenAITool
 				if params, ok := fn["parameters"].(map[string]any); ok {
 					tool.Function.Parameters = params
 				}
+				if strict, ok := fn["strict"].(bool); ok {
+					tool.Function.Strict = &strict
+				}
 				// Preserve cache_control
 				if cc, ok := toolMap["cache_control"].(map[string]any); ok {
 					tool.CacheControl = &dto.CacheControl{Type: "ephemeral"}
@@ -450,6 +524,9 @@ func (a *ClaudeToOpenAIAdaptor) convertTools(claudeTools []any) []dto.OpenAITool
 				if schema, ok := toolMap["input_schema"].(map[string]any); ok {
 					tool.Function.Parameters = schema
 				}
+				if strict, ok := toolMap["strict"].(bool); ok {
+					tool.Function.Strict = &strict
+				}
 				// Preserve cache_control
 				if cc, ok := toolMap["cache_control"].(map[string]any); ok {
 					tool.CacheControl = &dto.CacheControl{Type: "ephemeral"}
@@ -469,7 +546,7 @@ func (a *ClaudeToOpenAIAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

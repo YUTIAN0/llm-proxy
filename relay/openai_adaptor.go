@@ -63,7 +63,7 @@ func (a *OpenAIAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody i
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequest("POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}

@@ -203,9 +203,9 @@ func TestCircuitBreaker_IsOpen(t *testing.T) {
 
 func TestParseModelThinkingSuffix(t *testing.T) {
 	tests := []struct {
-		model  string
-		base   string
-		level  string
+		model string
+		base  string
+		level string
 	}{
 		{"Qwen3-32B-thinking", "Qwen3-32B", "high"},
 		{"Qwen3-32B-nothinking", "Qwen3-32B", "none"},

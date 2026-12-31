@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,8 +65,8 @@ func getCircuitBreaker(channelName string) *CircuitBreaker {
 // filling defaults for unset fields.
 func getCBConfig() config.CircuitBreakerConfig {
 	cfg := defaultCircuitBreakerConfig()
-	if globalCfg != nil && globalCfg.CircuitBreaker.Enabled {
-		cfg = globalCfg.CircuitBreaker
+	if gc := currentConfig(); gc != nil && gc.CircuitBreaker.Enabled {
+		cfg = gc.CircuitBreaker
 	}
 	if cfg.FailThreshold <= 0 {
 		cfg.FailThreshold = 5
@@ -179,8 +181,57 @@ func (cb *CircuitBreaker) Reset() {
 // getChannelCircuitBreaker returns the circuit breaker for a channel.
 // If circuit breaker is disabled, returns nil.
 func getChannelCircuitBreaker(channelName string) *CircuitBreaker {
-	if globalCfg == nil || !globalCfg.CircuitBreaker.Enabled {
+	if cfg := currentConfig(); cfg == nil || !cfg.CircuitBreaker.Enabled {
 		return nil
 	}
 	return getCircuitBreaker(channelName)
+}
+
+// getModelCircuitBreaker returns a circuit breaker scoped to channel+model.
+// Falls back to channel-level breaker when model is empty.
+func getModelCircuitBreaker(channelName, model string) *CircuitBreaker {
+	if cfg := currentConfig(); cfg == nil || !cfg.CircuitBreaker.Enabled {
+		return nil
+	}
+	if model == "" {
+		return getCircuitBreaker(channelName)
+	}
+	return getCircuitBreaker(channelName + "\x00" + model)
+}
+
+// CircuitBreakerSnapshot describes all tracked breakers for admin endpoints.
+type CircuitBreakerSnapshot struct {
+	Channel string `json:"channel"`
+	Model   string `json:"model"`
+	State   string `json:"state"`
+}
+
+// GetCircuitBreakers returns a deterministic snapshot of all breakers.
+func GetCircuitBreakers() []CircuitBreakerSnapshot {
+	var result []CircuitBreakerSnapshot
+	channelCircuitBreakers.Range(func(key, value any) bool {
+		name, _ := key.(string)
+		cb, ok := value.(*CircuitBreaker)
+		if !ok || cb == nil {
+			return true
+		}
+		channel, model := name, ""
+		if idx := strings.IndexByte(name, 0); idx >= 0 {
+			channel = name[:idx]
+			model = name[idx+1:]
+		}
+		result = append(result, CircuitBreakerSnapshot{
+			Channel: channel,
+			Model:   model,
+			State:   cb.State(),
+		})
+		return true
+	})
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Channel != result[j].Channel {
+			return result[i].Channel < result[j].Channel
+		}
+		return result[i].Model < result[j].Model
+	})
+	return result
 }

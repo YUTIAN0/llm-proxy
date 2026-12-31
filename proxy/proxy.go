@@ -107,6 +107,17 @@ func GetClientWithTimeout(timeout time.Duration) *http.Client {
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
+// CloseIdleConnections closes pooled idle upstream connections. Called during
+// config reload and graceful shutdown.
+func CloseIdleConnections() {
+	proxyMu.Lock()
+	tr := sharedTransport
+	proxyMu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 // IsEnabled returns true if proxy is configured and enabled
 func IsEnabled() bool {
 	proxyMu.RLock()
