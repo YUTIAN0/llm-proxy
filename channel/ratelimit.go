@@ -22,14 +22,33 @@ func (e *RateLimitError) Error() string {
 	return e.Message
 }
 
+type tokenBreakdown struct {
+	InputTokens         int
+	OutputTokens        int
+	CacheReadTokens     int
+	CacheCreationTokens int
+	ReasoningTokens     int
+}
+
+func (b *tokenBreakdown) add(u UsageStats) {
+	b.InputTokens += u.InputTokens
+	b.OutputTokens += u.OutputTokens
+	b.CacheReadTokens += u.CacheReadTokens
+	b.CacheCreationTokens += u.CacheCreationTokens
+	b.ReasoningTokens += u.ReasoningTokens
+}
+
 type quotaState struct {
-	minuteStart  time.Time
-	minuteReqs   int
-	minuteTokens int
-	dayKey       string
-	dayTokens    int
-	monthKey     string
-	monthTokens  int
+	minuteStart     time.Time
+	minuteReqs      int
+	minuteTokens    int
+	minuteBreakdown tokenBreakdown
+	dayKey          string
+	dayTokens       int
+	dayBreakdown    tokenBreakdown
+	monthKey        string
+	monthTokens     int
+	monthBreakdown  tokenBreakdown
 }
 
 type rateLimiter struct {
@@ -57,14 +76,17 @@ func (rl *rateLimiter) stateForLocked(key string, now time.Time) *quotaState {
 		st.minuteStart = minuteStart
 		st.minuteReqs = 0
 		st.minuteTokens = 0
+		st.minuteBreakdown = tokenBreakdown{}
 	}
 	if st.dayKey != dayKey {
 		st.dayKey = dayKey
 		st.dayTokens = 0
+		st.dayBreakdown = tokenBreakdown{}
 	}
 	if st.monthKey != monthKey {
 		st.monthKey = monthKey
 		st.monthTokens = 0
+		st.monthBreakdown = tokenBreakdown{}
 	}
 	return st
 }
@@ -131,6 +153,34 @@ func RecordAPIKeyTokenUsage(apiKey string, tokens int) {
 	st.monthTokens += tokens
 }
 
+// RecordAPIKeyUsage adds normalized token usage plus cache/reasoning
+// breakdowns to the API key's rolling minute, daily and monthly counters.
+func RecordAPIKeyUsage(apiKey string, usage UsageStats) {
+	total := usage.InputTokens + usage.OutputTokens
+	if apiKey == "" || (total <= 0 && usage.CacheReadTokens <= 0 && usage.CacheCreationTokens <= 0 && usage.ReasoningTokens <= 0) {
+		return
+	}
+	now := time.Now()
+	rl := apiKeyRateLimiter
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	st := rl.stateForLocked(apiKey, now)
+	st.minuteTokens += total
+	st.dayTokens += total
+	st.monthTokens += total
+	st.minuteBreakdown.add(usage)
+	st.dayBreakdown.add(usage)
+	st.monthBreakdown.add(usage)
+}
+
+func addBreakdownFields(usage map[string]any, prefix string, b tokenBreakdown) {
+	usage[prefix+"_input_tokens"] = b.InputTokens
+	usage[prefix+"_output_tokens"] = b.OutputTokens
+	usage[prefix+"_cache_read_tokens"] = b.CacheReadTokens
+	usage[prefix+"_cache_creation_tokens"] = b.CacheCreationTokens
+	usage[prefix+"_reasoning_tokens"] = b.ReasoningTokens
+}
+
 // ResetRateLimitState clears all in-memory rate limit counters.
 func ResetRateLimitState() {
 	rl := apiKeyRateLimiter
@@ -152,6 +202,9 @@ func APIKeyQuotaStatus(apiKey string, ak *config.APIKeyConfig) map[string]any {
 		"day_tokens":      st.dayTokens,
 		"month_tokens":    st.monthTokens,
 	}
+	addBreakdownFields(usage, "minute", st.minuteBreakdown)
+	addBreakdownFields(usage, "day", st.dayBreakdown)
+	addBreakdownFields(usage, "month", st.monthBreakdown)
 	rl.mu.Unlock()
 	if ak != nil {
 		usage["name"] = ak.Name

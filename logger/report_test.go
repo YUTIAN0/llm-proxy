@@ -36,16 +36,16 @@ func TestGenerateReport_Simple(t *testing.T) {
 			StatusCode:   200,
 		},
 		{
-			RequestID:  "req3",
-			Timestamp:  time.Now().Format(time.RFC3339),
-			APIKeyName: "user2",
+			RequestID:   "req3",
+			Timestamp:   time.Now().Format(time.RFC3339),
+			APIKeyName:  "user2",
 			ChannelName: "backup",
-			Model:      "gpt-4o",
-			InTokens:   200,
-			OutTokens:  400,
-			Duration:   700,
-			IsStream:   false,
-			StatusCode: 400,
+			Model:       "gpt-4o",
+			InTokens:    200,
+			OutTokens:   400,
+			Duration:    700,
+			IsStream:    false,
+			StatusCode:  400,
 		},
 	}
 
@@ -70,18 +70,103 @@ func TestGenerateReport_Simple(t *testing.T) {
 	}
 }
 
+func TestGenerateReport_CacheAndReasoningTokens(t *testing.T) {
+	ts := time.Now().Format(time.RFC3339)
+	entries := []AuditEntry{
+		{
+			RequestID:                "req1",
+			Timestamp:                ts,
+			APIKeyName:               "user1",
+			ChannelName:              "claude",
+			Model:                    "claude-4",
+			InTokens:                 160,
+			OutTokens:                40,
+			CacheReadTokens:          100,
+			CacheCreationTokens:      50,
+			ReasoningTokens:          12,
+			InputAudioTokens:         5,
+			InputImageTokens:         6,
+			InputTextTokens:          149,
+			OutputAudioTokens:        2,
+			OutputTextTokens:         38,
+			AcceptedPredictionTokens: 7,
+			RejectedPredictionTokens: 3,
+			ToolUsePromptTokens:      4,
+			CacheTokensByModality:    map[string]int{"TEXT": 80, "IMAGE": 20},
+			ThoughtsTokensByModality: map[string]int{"TEXT": 12},
+			StatusCode:               200,
+		},
+		{
+			RequestID:           "req2",
+			Timestamp:           ts,
+			APIKeyName:          "user1",
+			ChannelName:         "claude",
+			Model:               "claude-4",
+			InTokens:            20,
+			OutTokens:           5,
+			CacheReadTokens:     10,
+			CacheCreationTokens: 0,
+			ReasoningTokens:     3,
+			StatusCode:          200,
+		},
+	}
+
+	report := GenerateReport(entries)
+	if report.TotalCacheReadTokens != 110 || report.TotalCacheCreationTokens != 50 || report.TotalReasoningTokens != 15 {
+		t.Errorf("unexpected totals: %+v", report)
+	}
+	if len(report.ByAPIKey) != 1 || report.ByAPIKey[0].CacheReadTokens != 110 ||
+		report.ByAPIKey[0].CacheCreationTokens != 50 || report.ByAPIKey[0].ReasoningTokens != 15 {
+		t.Errorf("unexpected by-api-key stats: %+v", report.ByAPIKey)
+	}
+	if len(report.ByModel) != 1 || report.ByModel[0].CacheReadTokens != 110 ||
+		report.ByModel[0].CacheCreationTokens != 50 || report.ByModel[0].ReasoningTokens != 15 {
+		t.Errorf("unexpected by-model stats: %+v", report.ByModel)
+	}
+	if len(report.ByChannel) != 1 || report.ByChannel[0].CacheReadTokens != 110 ||
+		report.ByChannel[0].CacheCreationTokens != 50 || report.ByChannel[0].ReasoningTokens != 15 {
+		t.Errorf("unexpected by-channel stats: %+v", report.ByChannel)
+	}
+	if len(report.ByHour) != 1 || report.ByHour[0].CacheReadTokens != 110 ||
+		report.ByHour[0].CacheCreationTokens != 50 || report.ByHour[0].ReasoningTokens != 15 {
+		t.Errorf("unexpected by-hour stats: %+v", report.ByHour)
+	}
+	if report.InputAudioTokens != 5 || report.InputImageTokens != 6 || report.InputTextTokens != 149 ||
+		report.OutputAudioTokens != 2 || report.OutputTextTokens != 38 ||
+		report.AcceptedPredictionTokens != 7 || report.RejectedPredictionTokens != 3 ||
+		report.ToolUsePromptTokens != 4 || report.CacheTokensByModality["TEXT"] != 80 ||
+		report.CacheTokensByModality["IMAGE"] != 20 || report.ThoughtsTokensByModality["TEXT"] != 12 {
+		t.Errorf("unexpected fine-grained totals: %+v", report.TokenDetailStats)
+	}
+	if report.ByModel[0].InputAudioTokens != 5 || report.ByAPIKey[0].ToolUsePromptTokens != 4 ||
+		report.ByChannel[0].OutputTextTokens != 38 || report.ByHour[0].CacheTokensByModality["TEXT"] != 80 {
+		t.Errorf("unexpected fine-grained breakdown: %+v / %+v / %+v / %+v",
+			report.ByAPIKey[0], report.ByModel[0], report.ByChannel[0], report.ByHour[0])
+	}
+
+	text := FormatReport(report)
+	for _, want := range []string{
+		"CacheRead=110", "CacheCreation=50", "Reasoning=15", "Cache Read", "Cache Write", "Reasoning",
+		"Token Details:", "InputAudio=5", "ToolUsePrompt=4", "Cache Tokens By Modality: IMAGE=20, TEXT=80",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("formatted report missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestFormatReport(t *testing.T) {
 	entries := []AuditEntry{
 		{
-			RequestID:  "req1",
-			Timestamp:  time.Now().Format(time.RFC3339),
-			APIKeyName: "user1",
+			RequestID:   "req1",
+			Timestamp:   time.Now().Format(time.RFC3339),
+			APIKeyName:  "user1",
 			ChannelName: "minimax",
-			Model:      "gpt-4o",
-			InTokens:   100,
-			OutTokens:  200,
-			Duration:   500,
-			StatusCode: 200,
+			Model:       "gpt-4o",
+			InTokens:    100,
+			OutTokens:   200,
+			Duration:    500,
+			StatusCode:  200,
 		},
 	}
 	report := GenerateReport(entries)
@@ -97,15 +182,15 @@ func TestFormatReport(t *testing.T) {
 func TestFormatReportJSON(t *testing.T) {
 	entries := []AuditEntry{
 		{
-			RequestID:  "req1",
-			Timestamp:  time.Now().Format(time.RFC3339),
-			APIKeyName: "user1",
+			RequestID:   "req1",
+			Timestamp:   time.Now().Format(time.RFC3339),
+			APIKeyName:  "user1",
 			ChannelName: "minimax",
-			Model:      "gpt-4o",
-			InTokens:   100,
-			OutTokens:  200,
-			Duration:   500,
-			StatusCode: 200,
+			Model:       "gpt-4o",
+			InTokens:    100,
+			OutTokens:   200,
+			Duration:    500,
+			StatusCode:  200,
 		},
 	}
 	report := GenerateReport(entries)

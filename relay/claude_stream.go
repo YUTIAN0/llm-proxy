@@ -115,8 +115,7 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 		flusher.Flush()
 	}
 
-	info.InputTokens = state.InputTokens
-	info.OutputTokens = state.OutputTokens
+	info.TokenUsage = state.Usage
 	if info.InputTokens == 0 {
 		info.InputTokens = info.PreCountTokens
 	}
@@ -143,15 +142,8 @@ func (a *ClaudeToOpenAIAdaptor) sendStreamEnd(c *gin.Context, state *ClaudeStrea
 
 	c.Writer.WriteString("event: message_delta\n")
 	deltaData, _ := json.Marshal(MessageDeltaEvent{
-		Type: "message_delta",
-		Usage: MessageDeltaUsage{
-			InputTokens:                 state.InputTokens,
-			OutputTokens:                state.OutputTokens,
-			CacheCreationInputTokens:    0,
-			CacheReadInputTokens:        0,
-			ClaudeCacheCreation5MTokens: 0,
-			ClaudeCacheCreation1HTokens: 0,
-		},
+		Type:  "message_delta",
+		Usage: claudeMessageDeltaUsage(&state.Usage),
 		Delta: MessageDeltaContent{
 			StopReason: stopReason,
 		},
@@ -216,24 +208,11 @@ func (a *ClaudeToOpenAIAdaptor) openaiSseToClaudeWithState(c *gin.Context, sseEv
 	}
 
 	if usage, ok := sseEvent["usage"].(map[string]any); ok {
-		if pt, ok := usage["prompt_tokens"].(float64); ok {
-			state.InputTokens = int(pt)
-		}
-		if ct, ok := usage["completion_tokens"].(float64); ok {
-			state.OutputTokens = int(ct)
-		}
+		applyOpenAIUsage(&state.Usage, usage)
 	}
 
 	choices, ok := sseEvent["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		if usage, ok := sseEvent["usage"].(map[string]any); ok && state.SentMessageStart {
-			if pt, ok := usage["prompt_tokens"].(float64); ok {
-				state.InputTokens = int(pt)
-			}
-			if ct, ok := usage["completion_tokens"].(float64); ok {
-				state.OutputTokens = int(ct)
-			}
-		}
 		return
 	}
 
@@ -256,14 +235,7 @@ func (a *ClaudeToOpenAIAdaptor) openaiSseToClaudeWithState(c *gin.Context, sseEv
 				ID:      state.MessageID,
 				Model:   state.Model,
 				Content: []any{},
-				Usage: MessageUsage{
-					InputTokens:                 state.InputTokens,
-					CacheCreationInputTokens:    0,
-					CacheReadInputTokens:        0,
-					OutputTokens:                0,
-					ClaudeCacheCreation5MTokens: 0,
-					ClaudeCacheCreation1HTokens: 0,
-				},
+				Usage:   claudeMessageUsage(&state.Usage),
 			},
 		})
 		c.Writer.WriteString("data: " + string(msg) + "\n\n")
@@ -294,15 +266,8 @@ func (a *ClaudeToOpenAIAdaptor) openaiSseToClaudeWithState(c *gin.Context, sseEv
 
 		c.Writer.WriteString("event: message_delta\n")
 		deltaData, _ := json.Marshal(MessageDeltaEvent{
-			Type: "message_delta",
-			Usage: MessageDeltaUsage{
-				InputTokens:                 state.InputTokens,
-				OutputTokens:                state.OutputTokens,
-				CacheCreationInputTokens:    0,
-				CacheReadInputTokens:        0,
-				ClaudeCacheCreation5MTokens: 0,
-				ClaudeCacheCreation1HTokens: 0,
-			},
+			Type:  "message_delta",
+			Usage: claudeMessageDeltaUsage(&state.Usage),
 			Delta: MessageDeltaContent{
 				StopReason: stopReason,
 			},

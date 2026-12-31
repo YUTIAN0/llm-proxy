@@ -102,14 +102,13 @@ func (a *ResponsesToClaudeAdaptor) DoResponse(c *gin.Context, resp *http.Respons
 		return map[string]any{"error": map[string]any{"message": errMsg, "type": "upstream_error"}}, nil
 	}
 
+	if usageRaw, ok := claudeResp["usage"].(map[string]any); ok {
+		applyClaudeUsage(&info.TokenUsage, usageRaw)
+	}
+
 	responsesResp, err := ClaudeToResponsesResponse(claudeResp, info.OriginModel)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert Claude to responses: %w", err)
-	}
-
-	if responsesResp.Usage != nil {
-		info.InputTokens = responsesResp.Usage.InputTokens
-		info.OutputTokens = responsesResp.Usage.OutputTokens
 	}
 
 	return responsesResp, nil
@@ -235,12 +234,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 					info.UpstreamModel = m
 				}
 				if usageRaw, ok := msgRaw["usage"].(map[string]any); ok {
-					if pt, ok := usageRaw["input_tokens"].(float64); ok {
-						info.InputTokens = int(pt)
-					}
-					if ct, ok := usageRaw["output_tokens"].(float64); ok {
-						info.OutputTokens = int(ct)
-					}
+					applyClaudeUsage(&info.TokenUsage, usageRaw)
 				}
 			}
 			sendResponseCreated()
@@ -338,12 +332,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 
 		case "message_delta":
 			if usageRaw, ok := event["usage"].(map[string]any); ok {
-				if pt, ok := usageRaw["input_tokens"].(float64); ok {
-					info.InputTokens = int(pt)
-				}
-				if ct, ok := usageRaw["output_tokens"].(float64); ok {
-					info.OutputTokens = int(ct)
-				}
+				applyClaudeUsage(&info.TokenUsage, usageRaw)
 			}
 
 		case "message_stop":
@@ -501,7 +490,6 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	}
 
 	// Send response.completed
-	totalTokens := info.InputTokens + info.OutputTokens
 	sendEvent("response.completed", map[string]any{
 		"response": map[string]any{
 			"id":         responseID,
@@ -515,11 +503,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 				return info.OriginModel
 			}(),
 			"output": completedOutput,
-			"usage": map[string]any{
-				"input_tokens":  info.InputTokens,
-				"output_tokens": info.OutputTokens,
-				"total_tokens":  totalTokens,
-			},
+			"usage":  responsesUsageMap(&info.TokenUsage),
 		},
 	})
 

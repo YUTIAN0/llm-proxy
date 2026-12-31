@@ -92,14 +92,9 @@ func ClaudeToResponsesResponse(claudeResp map[string]any, model string) (*dto.Op
 
 	// Usage
 	if usageRaw, ok := claudeResp["usage"].(map[string]any); ok {
-		inputTokens, _ := usageRaw["input_tokens"].(float64)
-		outputTokens, _ := usageRaw["output_tokens"].(float64)
-		totalTokens := int(inputTokens) + int(outputTokens)
-		resp.Usage = &dto.ResponsesUsage{
-			InputTokens:  int(inputTokens),
-			OutputTokens: int(outputTokens),
-			TotalTokens:  totalTokens,
-		}
+		var u TokenUsage
+		applyClaudeUsage(&u, usageRaw)
+		resp.Usage = responsesUsageFromTokenUsage(&u)
 	}
 
 	return resp, nil

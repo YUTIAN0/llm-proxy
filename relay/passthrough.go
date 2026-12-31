@@ -184,39 +184,6 @@ func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.Chann
 	}
 }
 
-func parseUsageFromMap(result map[string]any) (int, int) {
-	if usage, ok := result["usage"].(map[string]any); ok {
-		in := asInt(usage["prompt_tokens"])
-		if in == 0 {
-			in = asInt(usage["input_tokens"])
-		}
-		out := asInt(usage["completion_tokens"])
-		if out == 0 {
-			out = asInt(usage["output_tokens"])
-		}
-		return in, out
-	}
-	if usage, ok := result["usageMetadata"].(map[string]any); ok {
-		return asInt(usage["promptTokenCount"]), asInt(usage["candidatesTokenCount"])
-	}
-	return 0, 0
-}
-
-func asInt(v any) int {
-	switch t := v.(type) {
-	case float64:
-		return int(t)
-	case int:
-		return t
-	case int64:
-		return int(t)
-	case json.Number:
-		i, _ := t.Int64()
-		return int(i)
-	}
-	return 0
-}
-
 // RelayPassthroughHandler forwards non-chat OpenAI-compatible endpoints
 // (embeddings, images, audio, rerank, moderations, legacy completions) without
 // protocol conversion while applying routing, auth, retries and accounting.
@@ -233,10 +200,15 @@ func RelayPassthroughHandler(c *gin.Context) {
 	path := c.Request.URL.Path
 	mode := constant.Path2RelayMode(path)
 	info := &RelayInfo{
-		Mode:      mode,
-		Format:    "openai",
-		RequestID: generateRequestID(),
-		StartTime: startTime,
+		Mode:           mode,
+		Endpoint:       path,
+		Method:         c.Request.Method,
+		Format:         "openai",
+		UpstreamFormat: "openai",
+		ClientIP:       c.ClientIP(),
+		UserAgent:      c.Request.UserAgent(),
+		RequestID:      generateRequestID(),
+		StartTime:      startTime,
 	}
 	var akConfig *config.APIKeyConfig
 	endpoint := endpointLabel(path)
@@ -246,11 +218,22 @@ func RelayPassthroughHandler(c *gin.Context) {
 			metrics.ObserveFirstToken(info.FirstTokenLatency)
 		}
 		metrics.ObserveRequest(endpoint, c.Writer.Status(), time.Since(startTime))
-		if info.InputTokens > 0 || info.OutputTokens > 0 {
-			metrics.AddTokens(info.ChannelName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		if info.InputTokens > 0 || info.OutputTokens > 0 || info.CacheReadTokens > 0 || info.CacheCreationTokens > 0 || info.ReasoningTokens > 0 ||
+			info.InputAudioTokens > 0 || info.InputImageTokens > 0 || info.InputTextTokens > 0 || info.OutputAudioTokens > 0 || info.OutputTextTokens > 0 ||
+			info.AcceptedPredictionTokens > 0 || info.RejectedPredictionTokens > 0 || info.ToolUsePromptTokens > 0 ||
+			len(info.CacheTokensDetails) > 0 || len(info.ThoughtsTokensDetails) > 0 {
+			metrics.AddTokenUsage(info.ChannelName, info.OriginModel, info.InputTokens, info.OutputTokens,
+				info.CacheReadTokens, info.CacheCreationTokens, info.ReasoningTokens,
+				TokenDetailsFromUsage(&info.TokenUsage))
 		}
 		if akConfig != nil {
-			channel.RecordAPIKeyTokenUsage(akConfig.Key, info.InputTokens+info.OutputTokens)
+			channel.RecordAPIKeyUsage(akConfig.Key, channel.UsageStats{
+				InputTokens:         info.InputTokens,
+				OutputTokens:        info.OutputTokens,
+				CacheReadTokens:     info.CacheReadTokens,
+				CacheCreationTokens: info.CacheCreationTokens,
+				ReasoningTokens:     info.ReasoningTokens,
+			})
 		}
 	}()
 
@@ -365,9 +348,11 @@ func RelayPassthroughHandler(c *gin.Context) {
 		}
 		ch := candidates[attempt]
 		info.LastUpstreamStatusCode = 0
-		info.InputTokens = 0
-		info.OutputTokens = 0
+		resetTokenUsage(&info.TokenUsage)
 		info.RetryAfter = 0
+		info.UpstreamErrorType = ""
+		info.UpstreamErrorCode = ""
+		info.AttemptStartTime = time.Time{}
 		info.ChannelName = ch.Name
 		info.APIKey = ch.APIKey
 		info.BaseURL = ch.BaseURL
@@ -390,6 +375,11 @@ func RelayPassthroughHandler(c *gin.Context) {
 		allBusy = false
 
 		attemptStart := time.Now()
+		if attempt == 0 {
+			info.QueueDuration += attemptStart.Sub(startTime)
+		}
+		info.AttemptStartTime = attemptStart
+		info.AttemptedChannels = append(info.AttemptedChannels, ch.Name)
 		upstreamURL := buildPassthroughURL(ch.BaseURL, path, c.Request.URL.RawQuery)
 		httpReq, reqErr := newUpstreamRequest(c, c.Request.Method, upstreamURL, bytes.NewReader(body))
 		if reqErr == nil {
@@ -402,20 +392,27 @@ func RelayPassthroughHandler(c *gin.Context) {
 		}
 		if reqErr != nil {
 			channel.ReleaseChannel(ch.Name)
+			attemptDur := time.Since(attemptStart)
+			info.UpstreamDuration += attemptDur
+			info.AttemptStartTime = time.Time{}
+			info.UpstreamErrorType = classifyRelayError(reqErr)
 			if cb != nil {
 				cb.RecordFailure()
 				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
 			}
-			metrics.ObserveUpstream(ch.Name, model, 0, time.Since(attemptStart))
+			metrics.ObserveUpstream(ch.Name, model, 0, attemptDur)
 			lastErr = reqErr
 			if isContextCanceled(c) || !cfg.Retry.Enabled || attempt >= maxAttempts-1 {
 				break
 			}
+			info.RetryCount++
 			metrics.RecordRetry(ch.Name, retryReason(reqErr, 0))
 			delay := policy.delay(attempt, 0)
+			waitStart := time.Now()
 			if !sleepWithContext(c.Request.Context(), delay) {
 				return
 			}
+			info.QueueDuration += time.Since(waitStart)
 			continue
 		}
 		info.LastUpstreamStatusCode = httpResp.StatusCode
@@ -424,27 +421,37 @@ func RelayPassthroughHandler(c *gin.Context) {
 		if httpResp.StatusCode >= 400 && cfg.Retry.Enabled &&
 			policy.retryableStatus(httpResp.StatusCode) && attempt < maxAttempts-1 {
 			info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
-			_, _ = io.Copy(io.Discard, httpResp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
 			httpResp.Body.Close()
+			recordUpstreamErrorBody(info, bodyBytes)
 			channel.ReleaseChannel(ch.Name)
+			attemptDur := time.Since(attemptStart)
+			info.UpstreamDuration += attemptDur
+			info.AttemptStartTime = time.Time{}
 			if cb != nil {
 				cb.RecordFailure()
 				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
 			}
-			metrics.ObserveUpstream(ch.Name, model, httpResp.StatusCode, time.Since(attemptStart))
+			metrics.ObserveUpstream(ch.Name, model, httpResp.StatusCode, attemptDur)
 			lastErr = fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+			info.RetryCount++
 			metrics.RecordRetry(ch.Name, strconv.Itoa(httpResp.StatusCode))
 			logger.Request(info.RequestID).Warn("passthrough retry",
 				logger.Fields{"channel": ch.Name, "status": httpResp.StatusCode})
+			waitStart := time.Now()
 			if !sleepWithContext(c.Request.Context(), policy.delay(attempt, info.RetryAfter)) {
 				return
 			}
+			info.QueueDuration += time.Since(waitStart)
 			continue
 		}
 
 		writeErr := forwardPassthroughResponse(c, httpResp, info)
 		channel.ReleaseChannel(ch.Name)
-		metrics.ObserveUpstream(ch.Name, model, info.LastUpstreamStatusCode, time.Since(attemptStart))
+		attemptDur := time.Since(attemptStart)
+		info.UpstreamDuration += attemptDur
+		info.AttemptStartTime = time.Time{}
+		metrics.ObserveUpstream(ch.Name, model, info.LastUpstreamStatusCode, attemptDur)
 		if cb != nil {
 			if info.LastUpstreamStatusCode >= 500 {
 				cb.RecordFailure()
@@ -453,7 +460,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 			}
 			metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
 		}
-		channel.RecordStats(info.ClientAPIKeyName, model, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, model)
 		if writeErr != nil {
 			lastErr = writeErr
 			logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), writeErr)
@@ -473,6 +480,9 @@ func RelayPassthroughHandler(c *gin.Context) {
 		status := http.StatusBadGateway
 		if allBusy {
 			status = http.StatusServiceUnavailable
+		}
+		if !info.AuditWritten {
+			logRelayResponse(info, nil, status, time.Since(startTime), lastErr)
 		}
 		c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
 	}
@@ -538,7 +548,10 @@ func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *Relay
 	}
 	var parsed map[string]any
 	if json.Unmarshal(body, &parsed) == nil {
-		info.InputTokens, info.OutputTokens = parseUsageFromMap(parsed)
+		applyUsageFromResponseMap(&info.TokenUsage, parsed)
+	}
+	if resp.StatusCode >= 400 {
+		recordUpstreamErrorBody(info, body)
 	}
 	if contentType == "" {
 		contentType = "application/json"

@@ -435,6 +435,9 @@ func (a *GeminiToOpenAIAdaptor) DoResponse(c *gin.Context, resp *http.Response, 
 	if err := json.Unmarshal(body, &openaiResp); err != nil {
 		return nil, err
 	}
+	if usage, ok := openaiResp["usage"].(map[string]any); ok {
+		applyOpenAIUsage(&info.TokenUsage, usage)
+	}
 
 	return a.convertOpenAIToGemini(openaiResp, info.OriginModel), nil
 }
@@ -517,11 +520,9 @@ func (a *GeminiToOpenAIAdaptor) convertOpenAIToGemini(openaiResp map[string]any,
 	result := map[string]any{"candidates": candidates}
 
 	if usage, ok := openaiResp["usage"].(map[string]any); ok {
-		result["usageMetadata"] = map[string]any{
-			"promptTokenCount":     usage["prompt_tokens"],
-			"candidatesTokenCount": usage["completion_tokens"],
-			"totalTokenCount":      usage["total_tokens"],
-		}
+		var u TokenUsage
+		applyOpenAIUsage(&u, usage)
+		result["usageMetadata"] = geminiUsageMetadataMap(&u)
 	}
 
 	return result
@@ -556,8 +557,6 @@ func (a *GeminiToOpenAIAdaptor) streamGeminiResponse(c *gin.Context, resp *http.
 	scanner.Buffer(buf, 1024*1024)
 
 	streamState := &geminiStreamState{tools: make(map[int]*geminiStreamToolCall)}
-	inputTokens := 0
-	outputTokens := 0
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -594,12 +593,7 @@ func (a *GeminiToOpenAIAdaptor) streamGeminiResponse(c *gin.Context, resp *http.
 
 			// Extract usage if present
 			if usage, ok := openaiResp["usage"].(map[string]any); ok {
-				if pt, ok := usage["prompt_tokens"].(float64); ok {
-					inputTokens = int(pt)
-				}
-				if ct, ok := usage["completion_tokens"].(float64); ok {
-					outputTokens = int(ct)
-				}
+				applyOpenAIUsage(&info.TokenUsage, usage)
 			}
 
 			// Convert OpenAI chunk to Gemini format
@@ -632,8 +626,6 @@ func (a *GeminiToOpenAIAdaptor) streamGeminiResponse(c *gin.Context, resp *http.
 		flusher.Flush()
 	}
 
-	info.InputTokens = inputTokens
-	info.OutputTokens = outputTokens
 	if info.InputTokens == 0 {
 		info.InputTokens = info.PreCountTokens
 	}
@@ -688,13 +680,9 @@ func (a *GeminiToOpenAIAdaptor) convertOpenAIStreamChunkToGemini(openaiResp map[
 	if !ok || len(choices) == 0 {
 		// Check for usage in final chunk
 		if usage, ok := openaiResp["usage"].(map[string]any); ok {
-			return map[string]any{
-				"usageMetadata": map[string]any{
-					"promptTokenCount":     usage["prompt_tokens"],
-					"candidatesTokenCount": usage["completion_tokens"],
-					"totalTokenCount":      usage["total_tokens"],
-				},
-			}
+			var u TokenUsage
+			applyOpenAIUsage(&u, usage)
+			return map[string]any{"usageMetadata": geminiUsageMetadataMap(&u)}
 		}
 		return nil
 	}
@@ -787,11 +775,9 @@ func (a *GeminiToOpenAIAdaptor) convertOpenAIStreamChunkToGemini(openaiResp map[
 	}
 
 	if usage, ok := openaiResp["usage"].(map[string]any); ok {
-		result["usageMetadata"] = map[string]any{
-			"promptTokenCount":     usage["prompt_tokens"],
-			"candidatesTokenCount": usage["completion_tokens"],
-			"totalTokenCount":      usage["total_tokens"],
-		}
+		var u TokenUsage
+		applyOpenAIUsage(&u, usage)
+		result["usageMetadata"] = geminiUsageMetadataMap(&u)
 	}
 
 	return result

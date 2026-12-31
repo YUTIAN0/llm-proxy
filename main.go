@@ -516,6 +516,8 @@ func queryAuditErrors(c *gin.Context, cfg *config.Config) {
 	channelFilter := c.Query("channel")
 	modelFilter := c.Query("model")
 	keyFilter := c.Query("key")
+	endpointFilter := c.Query("endpoint")
+	formatFilter := c.Query("format")
 	var since time.Time
 	if sinceStr := c.Query("since"); sinceStr != "" {
 		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
@@ -563,6 +565,12 @@ func queryAuditErrors(c *gin.Context, cfg *config.Config) {
 			continue
 		}
 		if keyFilter != "" && e.APIKeyName != keyFilter {
+			continue
+		}
+		if endpointFilter != "" && e.Endpoint != endpointFilter && relay.EndpointLabel(e.Endpoint) != endpointFilter {
+			continue
+		}
+		if formatFilter != "" && e.Format != formatFilter && e.UpstreamFormat != formatFilter {
 			continue
 		}
 		if !since.IsZero() {

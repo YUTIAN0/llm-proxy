@@ -490,17 +490,9 @@ func ChatResponseToResponsesResponse(chatResp map[string]any, model string) (*dt
 
 	// Usage
 	if usageRaw, ok := chatResp["usage"].(map[string]any); ok {
-		promptTokens, _ := usageRaw["prompt_tokens"].(float64)
-		completionTokens, _ := usageRaw["completion_tokens"].(float64)
-		totalTokens, _ := usageRaw["total_tokens"].(float64)
-		resp.Usage = &dto.ResponsesUsage{
-			InputTokens:  int(promptTokens),
-			OutputTokens: int(completionTokens),
-			TotalTokens:  int(totalTokens),
-		}
-		if resp.Usage.TotalTokens == 0 {
-			resp.Usage.TotalTokens = resp.Usage.InputTokens + resp.Usage.OutputTokens
-		}
+		var u TokenUsage
+		applyOpenAIUsage(&u, usageRaw)
+		resp.Usage = responsesUsageFromTokenUsage(&u)
 	}
 
 	return resp, nil
@@ -756,15 +748,9 @@ func ResponsesResponseToChatResponse(resp *dto.OpenAIResponsesResponse, model st
 
 	// Usage
 	if resp.Usage != nil {
-		usage := map[string]any{
-			"prompt_tokens":     resp.Usage.InputTokens,
-			"completion_tokens": resp.Usage.OutputTokens,
-			"total_tokens":      resp.Usage.TotalTokens,
-		}
-		if resp.Usage.TotalTokens == 0 {
-			usage["total_tokens"] = resp.Usage.InputTokens + resp.Usage.OutputTokens
-		}
-		result["usage"] = usage
+		var u TokenUsage
+		applyResponsesUsage(&u, resp.Usage)
+		result["usage"] = openAIUsageMap(&u)
 	}
 
 	return result

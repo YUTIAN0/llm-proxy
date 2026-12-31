@@ -11,12 +11,69 @@ import (
 	"time"
 )
 
+// TokenDetailStats carries fine-grained token breakdowns aggregated alongside
+// normalized totals. It is embedded in report structs so JSON fields flatten.
+type TokenDetailStats struct {
+	InputAudioTokens         int            `json:"input_audio_tokens,omitempty"`
+	InputImageTokens         int            `json:"input_image_tokens,omitempty"`
+	InputTextTokens          int            `json:"input_text_tokens,omitempty"`
+	OutputAudioTokens        int            `json:"output_audio_tokens,omitempty"`
+	OutputTextTokens         int            `json:"output_text_tokens,omitempty"`
+	AcceptedPredictionTokens int            `json:"accepted_prediction_tokens,omitempty"`
+	RejectedPredictionTokens int            `json:"rejected_prediction_tokens,omitempty"`
+	ToolUsePromptTokens      int            `json:"tool_use_prompt_tokens,omitempty"`
+	CacheTokensByModality    map[string]int `json:"cache_tokens_by_modality,omitempty"`
+	ThoughtsTokensByModality map[string]int `json:"thoughts_tokens_by_modality,omitempty"`
+}
+
+func addTokenDetailStats(dst *TokenDetailStats, e AuditEntry) {
+	if dst == nil {
+		return
+	}
+	dst.InputAudioTokens += e.InputAudioTokens
+	dst.InputImageTokens += e.InputImageTokens
+	dst.InputTextTokens += e.InputTextTokens
+	dst.OutputAudioTokens += e.OutputAudioTokens
+	dst.OutputTextTokens += e.OutputTextTokens
+	dst.AcceptedPredictionTokens += e.AcceptedPredictionTokens
+	dst.RejectedPredictionTokens += e.RejectedPredictionTokens
+	dst.ToolUsePromptTokens += e.ToolUsePromptTokens
+	if len(e.CacheTokensByModality) > 0 {
+		if dst.CacheTokensByModality == nil {
+			dst.CacheTokensByModality = make(map[string]int)
+		}
+		for k, v := range e.CacheTokensByModality {
+			dst.CacheTokensByModality[k] += v
+		}
+	}
+	if len(e.ThoughtsTokensByModality) > 0 {
+		if dst.ThoughtsTokensByModality == nil {
+			dst.ThoughtsTokensByModality = make(map[string]int)
+		}
+		for k, v := range e.ThoughtsTokensByModality {
+			dst.ThoughtsTokensByModality[k] += v
+		}
+	}
+}
+
+func (d TokenDetailStats) hasData() bool {
+	return d.InputAudioTokens > 0 || d.InputImageTokens > 0 || d.InputTextTokens > 0 ||
+		d.OutputAudioTokens > 0 || d.OutputTextTokens > 0 ||
+		d.AcceptedPredictionTokens > 0 || d.RejectedPredictionTokens > 0 ||
+		d.ToolUsePromptTokens > 0 || len(d.CacheTokensByModality) > 0 ||
+		len(d.ThoughtsTokensByModality) > 0
+}
+
 // Report represents an aggregated usage report
 type Report struct {
-	GeneratedAt     time.Time        `json:"generated_at"`
-	TotalRequests   int              `json:"total_requests"`
-	TotalInTokens   int              `json:"total_in_tokens"`
-	TotalOutTokens  int              `json:"total_out_tokens"`
+	GeneratedAt              time.Time `json:"generated_at"`
+	TotalRequests            int       `json:"total_requests"`
+	TotalInTokens            int       `json:"total_in_tokens"`
+	TotalOutTokens           int       `json:"total_out_tokens"`
+	TotalCacheReadTokens     int       `json:"total_cache_read_tokens"`
+	TotalCacheCreationTokens int       `json:"total_cache_creation_tokens"`
+	TotalReasoningTokens     int       `json:"total_reasoning_tokens"`
+	TokenDetailStats
 	TotalErrors     int              `json:"total_errors"`
 	AvgDurationMS   float64          `json:"avg_duration_ms"`
 	AvgFirstTokenMS float64          `json:"avg_first_token_ms,omitempty"`
@@ -28,40 +85,56 @@ type Report struct {
 
 // UsageByAPIKey holds usage stats per API key
 type UsageByAPIKey struct {
-	APIKey        string `json:"api_key"`
-	Requests      int    `json:"requests"`
-	InTokens      int    `json:"in_tokens"`
-	OutTokens     int    `json:"out_tokens"`
-	Errors        int    `json:"errors"`
-	AvgDurationMS int64  `json:"avg_duration_ms"`
+	APIKey              string `json:"api_key"`
+	Requests            int    `json:"requests"`
+	InTokens            int    `json:"in_tokens"`
+	OutTokens           int    `json:"out_tokens"`
+	CacheReadTokens     int    `json:"cache_read_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
+	ReasoningTokens     int    `json:"reasoning_tokens"`
+	TokenDetailStats
+	Errors        int   `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
 }
 
 // UsageByModel holds usage stats per model
 type UsageByModel struct {
-	Model         string `json:"model"`
-	Requests      int    `json:"requests"`
-	InTokens      int    `json:"in_tokens"`
-	OutTokens     int    `json:"out_tokens"`
-	Errors        int    `json:"errors"`
-	AvgDurationMS int64  `json:"avg_duration_ms"`
+	Model               string `json:"model"`
+	Requests            int    `json:"requests"`
+	InTokens            int    `json:"in_tokens"`
+	OutTokens           int    `json:"out_tokens"`
+	CacheReadTokens     int    `json:"cache_read_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
+	ReasoningTokens     int    `json:"reasoning_tokens"`
+	TokenDetailStats
+	Errors        int   `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
 }
 
 // UsageByChannel holds usage stats per channel
 type UsageByChannel struct {
-	Channel       string `json:"channel"`
-	Requests      int    `json:"requests"`
-	InTokens      int    `json:"in_tokens"`
-	OutTokens     int    `json:"out_tokens"`
-	Errors        int    `json:"errors"`
-	AvgDurationMS int64  `json:"avg_duration_ms"`
+	Channel             string `json:"channel"`
+	Requests            int    `json:"requests"`
+	InTokens            int    `json:"in_tokens"`
+	OutTokens           int    `json:"out_tokens"`
+	CacheReadTokens     int    `json:"cache_read_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
+	ReasoningTokens     int    `json:"reasoning_tokens"`
+	TokenDetailStats
+	Errors        int   `json:"errors"`
+	AvgDurationMS int64 `json:"avg_duration_ms"`
 }
 
 // UsageByHour holds usage stats per hour
 type UsageByHour struct {
-	Hour      string `json:"hour"`
-	Requests  int    `json:"requests"`
-	InTokens  int    `json:"in_tokens"`
-	OutTokens int    `json:"out_tokens"`
+	Hour                string `json:"hour"`
+	Requests            int    `json:"requests"`
+	InTokens            int    `json:"in_tokens"`
+	OutTokens           int    `json:"out_tokens"`
+	CacheReadTokens     int    `json:"cache_read_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
+	ReasoningTokens     int    `json:"reasoning_tokens"`
+	TokenDetailStats
 }
 
 var reportMu sync.Mutex
@@ -115,6 +188,10 @@ func GenerateReport(entries []AuditEntry) Report {
 	for _, e := range entries {
 		report.TotalInTokens += e.InTokens
 		report.TotalOutTokens += e.OutTokens
+		report.TotalCacheReadTokens += e.CacheReadTokens
+		report.TotalCacheCreationTokens += e.CacheCreationTokens
+		report.TotalReasoningTokens += e.ReasoningTokens
+		addTokenDetailStats(&report.TokenDetailStats, e)
 		totalDur += e.Duration
 		if e.StatusCode >= 400 {
 			report.TotalErrors++
@@ -136,6 +213,10 @@ func GenerateReport(entries []AuditEntry) Report {
 		apiKeyStats[key].Requests++
 		apiKeyStats[key].InTokens += e.InTokens
 		apiKeyStats[key].OutTokens += e.OutTokens
+		apiKeyStats[key].CacheReadTokens += e.CacheReadTokens
+		apiKeyStats[key].CacheCreationTokens += e.CacheCreationTokens
+		apiKeyStats[key].ReasoningTokens += e.ReasoningTokens
+		addTokenDetailStats(&apiKeyStats[key].TokenDetailStats, e)
 		apiKeyDur[key] += e.Duration
 		if e.StatusCode >= 400 {
 			apiKeyStats[key].Errors++
@@ -149,6 +230,10 @@ func GenerateReport(entries []AuditEntry) Report {
 			modelStats[e.Model].Requests++
 			modelStats[e.Model].InTokens += e.InTokens
 			modelStats[e.Model].OutTokens += e.OutTokens
+			modelStats[e.Model].CacheReadTokens += e.CacheReadTokens
+			modelStats[e.Model].CacheCreationTokens += e.CacheCreationTokens
+			modelStats[e.Model].ReasoningTokens += e.ReasoningTokens
+			addTokenDetailStats(&modelStats[e.Model].TokenDetailStats, e)
 			modelDur[e.Model] += e.Duration
 			if e.StatusCode >= 400 {
 				modelStats[e.Model].Errors++
@@ -163,6 +248,10 @@ func GenerateReport(entries []AuditEntry) Report {
 			channelStats[e.ChannelName].Requests++
 			channelStats[e.ChannelName].InTokens += e.InTokens
 			channelStats[e.ChannelName].OutTokens += e.OutTokens
+			channelStats[e.ChannelName].CacheReadTokens += e.CacheReadTokens
+			channelStats[e.ChannelName].CacheCreationTokens += e.CacheCreationTokens
+			channelStats[e.ChannelName].ReasoningTokens += e.ReasoningTokens
+			addTokenDetailStats(&channelStats[e.ChannelName].TokenDetailStats, e)
 			channelDur[e.ChannelName] += e.Duration
 			if e.StatusCode >= 400 {
 				channelStats[e.ChannelName].Errors++
@@ -179,6 +268,10 @@ func GenerateReport(entries []AuditEntry) Report {
 				hourStats[hour].Requests++
 				hourStats[hour].InTokens += e.InTokens
 				hourStats[hour].OutTokens += e.OutTokens
+				hourStats[hour].CacheReadTokens += e.CacheReadTokens
+				hourStats[hour].CacheCreationTokens += e.CacheCreationTokens
+				hourStats[hour].ReasoningTokens += e.ReasoningTokens
+				addTokenDetailStats(&hourStats[hour].TokenDetailStats, e)
 			}
 		}
 	}
@@ -272,13 +365,48 @@ func sortByHour(m map[string]*UsageByHour) []UsageByHour {
 	return result
 }
 
+func reportBorder(widths ...int) string {
+	parts := make([]string, len(widths))
+	for i, w := range widths {
+		parts[i] = strings.Repeat("-", w)
+	}
+	return strings.Join(parts, "-+-")
+}
+
+func formatModalityCounts(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // FormatReport generates a human-readable ASCII table report
 func FormatReport(report Report) string {
 	var b strings.Builder
 
 	b.WriteString(fmt.Sprintf("=== Usage Report (generated at %s) ===\n", report.GeneratedAt.Format("2006-01-02 15:04:05")))
 	b.WriteString(fmt.Sprintf("Total Requests: %d\n", report.TotalRequests))
-	b.WriteString(fmt.Sprintf("Total Tokens: In=%d Out=%d\n", report.TotalInTokens, report.TotalOutTokens))
+	b.WriteString(fmt.Sprintf("Total Tokens: In=%d Out=%d CacheRead=%d CacheCreation=%d Reasoning=%d\n",
+		report.TotalInTokens, report.TotalOutTokens,
+		report.TotalCacheReadTokens, report.TotalCacheCreationTokens, report.TotalReasoningTokens))
+	if report.TokenDetailStats.hasData() {
+		b.WriteString(fmt.Sprintf("Token Details: InputAudio=%d InputImage=%d InputText=%d OutputAudio=%d OutputText=%d AcceptedPrediction=%d RejectedPrediction=%d ToolUsePrompt=%d\n",
+			report.InputAudioTokens, report.InputImageTokens, report.InputTextTokens,
+			report.OutputAudioTokens, report.OutputTextTokens,
+			report.AcceptedPredictionTokens, report.RejectedPredictionTokens, report.ToolUsePromptTokens))
+		if len(report.CacheTokensByModality) > 0 {
+			b.WriteString("Cache Tokens By Modality: " + formatModalityCounts(report.CacheTokensByModality) + "\n")
+		}
+		if len(report.ThoughtsTokensByModality) > 0 {
+			b.WriteString("Thoughts Tokens By Modality: " + formatModalityCounts(report.ThoughtsTokensByModality) + "\n")
+		}
+	}
 	b.WriteString(fmt.Sprintf("Errors: %d\n", report.TotalErrors))
 	b.WriteString(fmt.Sprintf("Avg Duration: %.0fms\n", report.AvgDurationMS))
 	if report.AvgFirstTokenMS > 0 {
@@ -289,10 +417,12 @@ func FormatReport(report Report) string {
 	// API Key stats
 	if len(report.ByAPIKey) > 0 {
 		b.WriteString("=== By API Key ===\n")
-		b.WriteString(fmt.Sprintf("%-20s | %6s | %10s | %10s | %6s\n", "API Key", "Reqs", "In Tokens", "Out Tokens", "Errors"))
-		b.WriteString(strings.Repeat("-", 20) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		b.WriteString(fmt.Sprintf("%-20s | %6s | %10s | %10s | %10s | %10s | %10s | %6s\n",
+			"API Key", "Reqs", "In Tokens", "Out Tokens", "Cache Read", "Cache Write", "Reasoning", "Errors"))
+		b.WriteString(reportBorder(20, 6, 10, 10, 10, 10, 10, 6) + "\n")
 		for _, s := range report.ByAPIKey {
-			b.WriteString(fmt.Sprintf("%-20s | %6d | %10d | %10d | %6d\n", s.APIKey, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+			b.WriteString(fmt.Sprintf("%-20s | %6d | %10d | %10d | %10d | %10d | %10d | %6d\n",
+				s.APIKey, s.Requests, s.InTokens, s.OutTokens, s.CacheReadTokens, s.CacheCreationTokens, s.ReasoningTokens, s.Errors))
 		}
 		b.WriteString("\n")
 	}
@@ -300,10 +430,12 @@ func FormatReport(report Report) string {
 	// Model stats
 	if len(report.ByModel) > 0 {
 		b.WriteString("=== By Model ===\n")
-		b.WriteString(fmt.Sprintf("%-25s | %6s | %10s | %10s | %6s\n", "Model", "Reqs", "In Tokens", "Out Tokens", "Errors"))
-		b.WriteString(strings.Repeat("-", 25) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		b.WriteString(fmt.Sprintf("%-25s | %6s | %10s | %10s | %10s | %10s | %10s | %6s\n",
+			"Model", "Reqs", "In Tokens", "Out Tokens", "Cache Read", "Cache Write", "Reasoning", "Errors"))
+		b.WriteString(reportBorder(25, 6, 10, 10, 10, 10, 10, 6) + "\n")
 		for _, s := range report.ByModel {
-			b.WriteString(fmt.Sprintf("%-25s | %6d | %10d | %10d | %6d\n", s.Model, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+			b.WriteString(fmt.Sprintf("%-25s | %6d | %10d | %10d | %10d | %10d | %10d | %6d\n",
+				s.Model, s.Requests, s.InTokens, s.OutTokens, s.CacheReadTokens, s.CacheCreationTokens, s.ReasoningTokens, s.Errors))
 		}
 		b.WriteString("\n")
 	}
@@ -311,10 +443,12 @@ func FormatReport(report Report) string {
 	// Channel stats
 	if len(report.ByChannel) > 0 {
 		b.WriteString("=== By Channel ===\n")
-		b.WriteString(fmt.Sprintf("%-15s | %6s | %10s | %10s | %6s\n", "Channel", "Reqs", "In Tokens", "Out Tokens", "Errors"))
-		b.WriteString(strings.Repeat("-", 15) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 6) + "\n")
+		b.WriteString(fmt.Sprintf("%-15s | %6s | %10s | %10s | %10s | %10s | %10s | %6s\n",
+			"Channel", "Reqs", "In Tokens", "Out Tokens", "Cache Read", "Cache Write", "Reasoning", "Errors"))
+		b.WriteString(reportBorder(15, 6, 10, 10, 10, 10, 10, 6) + "\n")
 		for _, s := range report.ByChannel {
-			b.WriteString(fmt.Sprintf("%-15s | %6d | %10d | %10d | %6d\n", s.Channel, s.Requests, s.InTokens, s.OutTokens, s.Errors))
+			b.WriteString(fmt.Sprintf("%-15s | %6d | %10d | %10d | %10d | %10d | %10d | %6d\n",
+				s.Channel, s.Requests, s.InTokens, s.OutTokens, s.CacheReadTokens, s.CacheCreationTokens, s.ReasoningTokens, s.Errors))
 		}
 		b.WriteString("\n")
 	}
@@ -322,10 +456,12 @@ func FormatReport(report Report) string {
 	// Hourly stats
 	if len(report.ByHour) > 0 {
 		b.WriteString("=== By Hour ===\n")
-		b.WriteString(fmt.Sprintf("%-16s | %6s | %10s | %10s\n", "Hour", "Reqs", "In Tokens", "Out Tokens"))
-		b.WriteString(strings.Repeat("-", 16) + "-+-" + strings.Repeat("-", 6) + "-+-" + strings.Repeat("-", 10) + "-+-" + strings.Repeat("-", 10) + "\n")
+		b.WriteString(fmt.Sprintf("%-16s | %6s | %10s | %10s | %10s | %10s | %10s\n",
+			"Hour", "Reqs", "In Tokens", "Out Tokens", "Cache Read", "Cache Write", "Reasoning"))
+		b.WriteString(reportBorder(16, 6, 10, 10, 10, 10, 10) + "\n")
 		for _, s := range report.ByHour {
-			b.WriteString(fmt.Sprintf("%-16s | %6d | %10d | %10d\n", s.Hour, s.Requests, s.InTokens, s.OutTokens))
+			b.WriteString(fmt.Sprintf("%-16s | %6d | %10d | %10d | %10d | %10d | %10d\n",
+				s.Hour, s.Requests, s.InTokens, s.OutTokens, s.CacheReadTokens, s.CacheCreationTokens, s.ReasoningTokens))
 		}
 		b.WriteString("\n")
 	}

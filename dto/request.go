@@ -219,9 +219,13 @@ type ResponsesUsage struct {
 
 // ResponsesTokenDetails represents detailed token counts.
 type ResponsesTokenDetails struct {
-	CachedTokens    int `json:"cached_tokens,omitempty"`
-	TextTokens      int `json:"text_tokens,omitempty"`
-	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+	CachedTokens             int `json:"cached_tokens,omitempty"`
+	TextTokens               int `json:"text_tokens,omitempty"`
+	ImageTokens              int `json:"image_tokens,omitempty"`
+	AudioTokens              int `json:"audio_tokens,omitempty"`
+	ReasoningTokens          int `json:"reasoning_tokens,omitempty"`
+	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
+	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
 }
 
 // ResponsesStreamEvent represents an SSE event from the Responses API stream.

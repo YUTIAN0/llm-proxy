@@ -79,6 +79,10 @@ func RelayHandler(c *gin.Context) {
 	requestID := generateRequestID()
 	info := &RelayInfo{
 		Mode:      mode,
+		Endpoint:  path,
+		Method:    c.Request.Method,
+		ClientIP:  c.ClientIP(),
+		UserAgent: c.Request.UserAgent(),
 		IsStream:  c.GetHeader("Accept") == "text/event-stream" || c.GetHeader("Accept") == "text/event-stream, */*",
 		RequestID: requestID,
 		StartTime: startTime,
@@ -91,11 +95,22 @@ func RelayHandler(c *gin.Context) {
 			metrics.ObserveFirstToken(info.FirstTokenLatency)
 		}
 		metrics.ObserveRequest(endpoint, c.Writer.Status(), time.Since(startTime))
-		if info.InputTokens > 0 || info.OutputTokens > 0 {
-			metrics.AddTokens(info.ChannelName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		if info.InputTokens > 0 || info.OutputTokens > 0 || info.CacheReadTokens > 0 || info.CacheCreationTokens > 0 || info.ReasoningTokens > 0 ||
+			info.InputAudioTokens > 0 || info.InputImageTokens > 0 || info.InputTextTokens > 0 || info.OutputAudioTokens > 0 || info.OutputTextTokens > 0 ||
+			info.AcceptedPredictionTokens > 0 || info.RejectedPredictionTokens > 0 || info.ToolUsePromptTokens > 0 ||
+			len(info.CacheTokensDetails) > 0 || len(info.ThoughtsTokensDetails) > 0 {
+			metrics.AddTokenUsage(info.ChannelName, info.OriginModel, info.InputTokens, info.OutputTokens,
+				info.CacheReadTokens, info.CacheCreationTokens, info.ReasoningTokens,
+				TokenDetailsFromUsage(&info.TokenUsage))
 		}
 		if akConfig != nil {
-			channel.RecordAPIKeyTokenUsage(akConfig.Key, info.InputTokens+info.OutputTokens)
+			channel.RecordAPIKeyUsage(akConfig.Key, channel.UsageStats{
+				InputTokens:         info.InputTokens,
+				OutputTokens:        info.OutputTokens,
+				CacheReadTokens:     info.CacheReadTokens,
+				CacheCreationTokens: info.CacheCreationTokens,
+				ReasoningTokens:     info.ReasoningTokens,
+			})
 		}
 	}()
 
@@ -309,13 +324,15 @@ func RelayHandler(c *gin.Context) {
 		// from passthrough probing) cannot leak into auto-detect decisions or
 		// accounting for the next channel.
 		info.LastUpstreamStatusCode = 0
-		info.InputTokens = 0
-		info.OutputTokens = 0
+		resetTokenUsage(&info.TokenUsage)
 		info.PreCountTokens = 0
 		info.FirstTokenTime = time.Time{}
 		info.FirstTokenRecorded = false
 		info.FirstTokenLatency = 0
 		info.RetryAfter = 0
+		info.UpstreamErrorType = ""
+		info.UpstreamErrorCode = ""
+		info.AttemptStartTime = time.Time{}
 
 		if attempt > 0 {
 			logger.Request(info.RequestID).Warn("retry attempt",
@@ -346,6 +363,11 @@ func RelayHandler(c *gin.Context) {
 		allBusy = false
 
 		attemptStart := time.Now()
+		if attempt == 0 {
+			info.QueueDuration += attemptStart.Sub(startTime)
+		}
+		info.AttemptStartTime = attemptStart
+		info.AttemptedChannels = append(info.AttemptedChannels, ch.Name)
 		var err error
 		if info.Format == "responses" {
 			err = handleResponsesAutoDetect(c, path, mode, info, body, ch, bodyModel, startTime)
@@ -356,7 +378,17 @@ func RelayHandler(c *gin.Context) {
 		}
 		channel.ReleaseChannel(ch.Name)
 
-		metrics.ObserveUpstream(ch.Name, bodyModel, info.LastUpstreamStatusCode, time.Since(attemptStart))
+		attemptDur := time.Since(attemptStart)
+		info.UpstreamDuration += attemptDur
+		info.AttemptStartTime = time.Time{}
+		metrics.ObserveUpstream(ch.Name, bodyModel, info.LastUpstreamStatusCode, attemptDur)
+		if err != nil && info.UpstreamErrorType == "" {
+			if info.LastUpstreamStatusCode == 0 {
+				info.UpstreamErrorType = classifyRelayError(err)
+			} else {
+				info.UpstreamErrorType = "upstream_error"
+			}
+		}
 		// Record circuit breaker result. Upstream 5xx and transport errors
 		// count as failures; 4xx client errors do not trip the breaker.
 		if cb != nil {
@@ -387,13 +419,16 @@ func RelayHandler(c *gin.Context) {
 			break
 		}
 		delay := policy.delay(attempt, info.RetryAfter)
+		info.RetryCount++
 		metrics.RecordRetry(ch.Name, retryReason(err, info.LastUpstreamStatusCode))
 		logger.Request(info.RequestID).Warn("retry scheduled",
 			logger.Fields{"attempt": attempt + 1, "delay_ms": delay.Milliseconds(), "channel": ch.Name, "status": info.LastUpstreamStatusCode})
 		if delay > 0 {
+			waitStart := time.Now()
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
+				info.QueueDuration += time.Since(waitStart)
 			case <-c.Request.Context().Done():
 				timer.Stop()
 				return
@@ -415,6 +450,9 @@ func RelayHandler(c *gin.Context) {
 		if allBusy {
 			status = http.StatusServiceUnavailable
 		}
+		if !info.AuditWritten {
+			logRelayResponse(info, nil, status, time.Since(startTime), lastErr)
+		}
 		c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
 	}
 }
@@ -431,6 +469,9 @@ func retryReason(err error, status int) string {
 	}
 	return "network"
 }
+
+// EndpointLabel maps a request path to its normalized metrics/audit endpoint label.
+func EndpointLabel(path string) string { return endpointLabel(path) }
 
 func endpointLabel(path string) string {
 	switch {
@@ -469,6 +510,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	if adaptor == nil {
 		adaptor = selectAdaptor(info.Format, ch.Format, mode)
 	}
+	info.UpstreamFormat = upstreamFormatForAdaptor(adaptor)
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
@@ -523,6 +565,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		body, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, body)
 		logger.Request(info.RequestID).Warn("relay retry trigger",
 			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(body), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
@@ -533,11 +576,12 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	if httpResp.StatusCode >= 400 {
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, bodyBytes)
 		errMsg := truncateStr(string(bodyBytes), 500)
 		logger.Request(info.RequestID).Error("upstream error",
 			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": errMsg})
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), fmt.Errorf("upstream returned %d", httpResp.StatusCode))
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": errMsg, "type": "upstream_error"}})
 		return nil
 	}
@@ -563,11 +607,15 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		}
 		if handled {
 			if streamErr != nil {
+				if info.UpstreamErrorType == "" {
+					info.UpstreamErrorType = classifyStreamError(streamErr)
+				}
 				logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
+				recordChannelStats(info, info.OriginModel)
 				return streamErr
 			}
 			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-			channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+			recordChannelStats(info, info.OriginModel)
 			return nil
 		}
 	}
@@ -585,7 +633,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 			_, _ = c.Writer.WriteString(s)
 		}
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		return nil
 	}
 
@@ -594,34 +642,13 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 			info.InputTokens = info.PreCountTokens
 		}
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		c.Data(httpResp.StatusCode, "application/json", raw)
 		return nil
 	}
 
 	if r, ok := result.(map[string]any); ok {
-		if usage, ok := r["usage"].(map[string]any); ok {
-			for _, field := range []string{"prompt_tokens", "input_tokens"} {
-				if v, ok := usage[field]; ok {
-					switch t := v.(type) {
-					case float64:
-						info.InputTokens = int(t)
-					case int:
-						info.InputTokens = t
-					}
-				}
-			}
-			for _, field := range []string{"completion_tokens", "output_tokens"} {
-				if v, ok := usage[field]; ok {
-					switch t := v.(type) {
-					case float64:
-						info.OutputTokens = int(t)
-					case int:
-						info.OutputTokens = t
-					}
-				}
-			}
-		}
+		applyUsageFromResponseMap(&info.TokenUsage, r)
 	}
 
 	// Fallback to pre-counted tokens if upstream didn't return usage
@@ -630,7 +657,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	}
 
 	logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	recordChannelStats(info, info.OriginModel)
 	c.JSON(httpResp.StatusCode, result)
 	return nil
 }

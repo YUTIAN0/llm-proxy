@@ -88,10 +88,7 @@ func (a *ResponsesCompactAdaptor) DoResponse(c *gin.Context, resp *http.Response
 	}
 
 	// Extract usage
-	if compactResp.Usage != nil {
-		info.InputTokens = compactResp.Usage.InputTokens
-		info.OutputTokens = compactResp.Usage.OutputTokens
-	}
+	applyResponsesUsage(&info.TokenUsage, compactResp.Usage)
 
 	// Return as-is (passthrough)
 	var result any

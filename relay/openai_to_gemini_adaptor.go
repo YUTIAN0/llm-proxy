@@ -96,6 +96,9 @@ func (a *OpenAIToGeminiAdaptor) DoResponse(c *gin.Context, resp *http.Response, 
 	if err := json.Unmarshal(body, &geminiResp); err != nil {
 		return nil, fmt.Errorf("failed to parse Gemini response: %w", err)
 	}
+	if usage, ok := geminiResp["usageMetadata"].(map[string]any); ok {
+		applyGeminiUsage(&info.TokenUsage, usage)
+	}
 
 	return ResponseGeminiChat2OpenAI(geminiResp, info.OriginModel), nil
 }
@@ -124,8 +127,6 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 	var utf8Remainder []byte
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	inputTokens := 0
-	outputTokens := 0
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -162,16 +163,7 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 
 		// Extract usage from Gemini response
 		if usage, ok := geminiResp["usageMetadata"].(map[string]any); ok {
-			if pt, ok := usage["promptTokenCount"].(float64); ok {
-				inputTokens = int(pt)
-			}
-			outputTokens = 0
-			if ct, ok := usage["candidatesTokenCount"].(float64); ok {
-				outputTokens = int(ct)
-			}
-			if tt, ok := usage["thoughtsTokenCount"].(float64); ok {
-				outputTokens += int(tt)
-			}
+			applyGeminiUsage(&info.TokenUsage, usage)
 		}
 
 		// Add id and model
@@ -190,8 +182,6 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 		flusher.Flush()
 
 		if isStop {
-			info.InputTokens = inputTokens
-			info.OutputTokens = outputTokens
 			if info.InputTokens == 0 {
 				info.InputTokens = info.PreCountTokens
 			}
@@ -201,8 +191,6 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 		}
 	}
 
-	info.InputTokens = inputTokens
-	info.OutputTokens = outputTokens
 	if info.InputTokens == 0 {
 		info.InputTokens = info.PreCountTokens
 	}

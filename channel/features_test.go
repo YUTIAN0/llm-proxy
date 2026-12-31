@@ -132,6 +132,105 @@ func TestAPIKeyRateLimits(t *testing.T) {
 	}
 }
 
+func TestRecordUsageCacheAndReasoningStats(t *testing.T) {
+	InitStats(config.StatsConfig{Enabled: true})
+	t.Cleanup(StopStats)
+
+	RecordUsage("alice", "claude-4", UsageStats{
+		InputTokens:              160,
+		OutputTokens:             40,
+		CacheReadTokens:          100,
+		CacheCreationTokens:      50,
+		ReasoningTokens:          12,
+		InputAudioTokens:         5,
+		InputImageTokens:         6,
+		InputTextTokens:          149,
+		OutputAudioTokens:        2,
+		OutputTextTokens:         38,
+		AcceptedPredictionTokens: 7,
+		RejectedPredictionTokens: 3,
+		ToolUsePromptTokens:      4,
+		CacheTokensByModality:    map[string]int{"TEXT": 80, "IMAGE": 20},
+		ThoughtsTokensByModality: map[string]int{"TEXT": 12},
+	})
+	RecordStats("alice", "claude-4", 20, 5)
+
+	snap := StatsSnapshot()
+	if snap == nil {
+		t.Fatal("expected stats snapshot")
+	}
+	keys, _ := snap["keys"].([]map[string]any)
+	if len(keys) != 1 {
+		t.Fatalf("expected 1 key, got %v", snap["keys"])
+	}
+	key := keys[0]
+	if key["name"] != "alice" || key["requests"] != int64(2) {
+		t.Errorf("unexpected key stats: %v", key)
+	}
+	if key["input_tokens"] != int64(180) || key["output_tokens"] != int64(45) ||
+		key["cache_read_tokens"] != int64(100) || key["cache_creation_tokens"] != int64(50) ||
+		key["reasoning_tokens"] != int64(12) {
+		t.Errorf("unexpected token totals: %v", key)
+	}
+	models, _ := key["models"].(map[string]any)
+	model, _ := models["claude-4"].(map[string]any)
+	if model == nil {
+		t.Fatalf("missing model stats: %v", models)
+	}
+	if model["input_tokens"] != int64(180) || model["output_tokens"] != int64(45) ||
+		model["cache_read_tokens"] != int64(100) || model["cache_creation_tokens"] != int64(50) ||
+		model["reasoning_tokens"] != int64(12) {
+		t.Errorf("unexpected model token totals: %v", model)
+	}
+	if model["input_audio_tokens"] != int64(5) || model["input_image_tokens"] != int64(6) ||
+		model["input_text_tokens"] != int64(149) || model["output_audio_tokens"] != int64(2) ||
+		model["output_text_tokens"] != int64(38) || model["accepted_prediction_tokens"] != int64(7) ||
+		model["rejected_prediction_tokens"] != int64(3) || model["tool_use_prompt_tokens"] != int64(4) {
+		t.Errorf("unexpected model fine-grained totals: %v", model)
+	}
+	cacheMods, _ := model["cache_tokens_by_modality"].(map[string]int64)
+	if cacheMods["TEXT"] != int64(80) || cacheMods["IMAGE"] != int64(20) {
+		t.Errorf("unexpected cache modality totals: %v", cacheMods)
+	}
+	thoughtMods, _ := model["thoughts_tokens_by_modality"].(map[string]int64)
+	if thoughtMods["TEXT"] != int64(12) {
+		t.Errorf("unexpected thoughts modality totals: %v", thoughtMods)
+	}
+}
+
+func TestAPIKeyQuotaStatusBreakdown(t *testing.T) {
+	ResetRateLimitState()
+	t.Cleanup(ResetRateLimitState)
+	RecordAPIKeyUsage("k", UsageStats{
+		InputTokens:         60,
+		OutputTokens:        10,
+		CacheReadTokens:     30,
+		CacheCreationTokens: 5,
+		ReasoningTokens:     4,
+	})
+	status := APIKeyQuotaStatus("k", nil)
+	want := map[string]int{
+		"minute_tokens":                70,
+		"day_tokens":                   70,
+		"month_tokens":                 70,
+		"minute_input_tokens":          60,
+		"minute_output_tokens":         10,
+		"minute_cache_read_tokens":     30,
+		"minute_cache_creation_tokens": 5,
+		"minute_reasoning_tokens":      4,
+		"day_input_tokens":             60,
+		"day_cache_read_tokens":        30,
+		"month_output_tokens":          10,
+		"month_cache_creation_tokens":  5,
+		"month_reasoning_tokens":       4,
+	}
+	for k, v := range want {
+		if status[k] != v {
+			t.Errorf("status[%q] = %v, want %d (status=%v)", k, status[k], v, status)
+		}
+	}
+}
+
 func TestAPIKeyTokenQuotas(t *testing.T) {
 	ResetRateLimitState()
 	t.Cleanup(ResetRateLimitState)

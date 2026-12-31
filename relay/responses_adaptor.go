@@ -113,10 +113,7 @@ func (a *ResponsesAdaptor) DoResponse(c *gin.Context, resp *http.Response, info 
 	}
 
 	// Extract usage for stats
-	if responsesResp.Usage != nil {
-		info.InputTokens = responsesResp.Usage.InputTokens
-		info.OutputTokens = responsesResp.Usage.OutputTokens
-	}
+	applyResponsesUsage(&info.TokenUsage, responsesResp.Usage)
 
 	return responsesResp, nil
 }
@@ -256,12 +253,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 
 		// Extract usage from chunk if available (including usage-only chunks)
 		if usageRaw, ok := chunk["usage"].(map[string]any); ok {
-			if pt, ok := usageRaw["prompt_tokens"].(float64); ok {
-				info.InputTokens = int(pt)
-			}
-			if ct, ok := usageRaw["completion_tokens"].(float64); ok {
-				info.OutputTokens = int(ct)
-			}
+			applyOpenAIUsage(&info.TokenUsage, usageRaw)
 		}
 
 		// Process choices
@@ -529,7 +521,6 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	}
 
 	// Send response.completed (or incomplete when upstream hit max tokens)
-	totalTokens := info.InputTokens + info.OutputTokens
 	responseObj := map[string]any{
 		"id":         responseID,
 		"object":     "response",
@@ -542,11 +533,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 			return info.OriginModel
 		}(),
 		"output": completedOutput,
-		"usage": map[string]any{
-			"input_tokens":  info.InputTokens,
-			"output_tokens": info.OutputTokens,
-			"total_tokens":  totalTokens,
-		},
+		"usage":  responsesUsageMap(&info.TokenUsage),
 	}
 	eventType := "response.completed"
 	if streamFinishReason == "length" {
@@ -679,11 +666,8 @@ func (a *ResponsesPassthroughAdaptor) streamPassthrough(c *gin.Context, httpResp
 			if data != "[DONE]" {
 				var event dto.ResponsesStreamEvent
 				if json.Unmarshal([]byte(data), &event) == nil {
-					if event.Type == "response.completed" && event.Response != nil {
-						if event.Response.Usage != nil {
-							info.InputTokens = event.Response.Usage.InputTokens
-							info.OutputTokens = event.Response.Usage.OutputTokens
-						}
+					if (event.Type == "response.completed" || event.Type == "response.incomplete") && event.Response != nil {
+						applyResponsesUsage(&info.TokenUsage, event.Response.Usage)
 					}
 				}
 			}

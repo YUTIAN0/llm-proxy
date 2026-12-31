@@ -566,6 +566,12 @@ func (a *ClaudeToOpenAIAdaptor) DoResponse(c *gin.Context, resp *http.Response, 
 	if err != nil {
 		return nil, err
 	}
+	var openaiResp map[string]any
+	if json.Unmarshal(body, &openaiResp) == nil {
+		if usage, ok := openaiResp["usage"].(map[string]any); ok {
+			applyOpenAIUsage(&info.TokenUsage, usage)
+		}
+	}
 	claudeResp := a.convertOpenAIToClaude(body, info.OriginModel)
 	return claudeResp, nil
 }
@@ -585,12 +591,9 @@ func (a *ClaudeToOpenAIAdaptor) convertOpenAIToClaude(openaiBody []byte, model s
 
 	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
 	if u, ok := openaiResp["usage"].(map[string]any); ok {
-		if pt, ok := u["prompt_tokens"].(float64); ok {
-			usage["input_tokens"] = int(pt)
-		}
-		if ct, ok := u["completion_tokens"].(float64); ok {
-			usage["output_tokens"] = int(ct)
-		}
+		var tmp TokenUsage
+		applyOpenAIUsage(&tmp, u)
+		usage = claudeUsageMap(&tmp)
 	}
 
 	choices, ok := openaiResp["choices"].([]any)

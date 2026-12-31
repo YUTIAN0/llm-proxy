@@ -672,19 +672,9 @@ func ResponseGeminiChat2OpenAI(geminiResp map[string]any, model string) map[stri
 
 	// Usage
 	if usageMetadata != nil {
-		promptTokens, _ := usageMetadata["promptTokenCount"].(float64)
-		totalTokens, _ := usageMetadata["totalTokenCount"].(float64)
-		candidatesTokens, _ := usageMetadata["candidatesTokenCount"].(float64)
-		thoughtsTokens, _ := usageMetadata["thoughtsTokenCount"].(float64)
-		completionTokens := candidatesTokens + thoughtsTokens
-		if completionTokens == 0 && totalTokens > 0 {
-			completionTokens = totalTokens - promptTokens
-		}
-		result["usage"] = map[string]any{
-			"prompt_tokens":     int(promptTokens),
-			"completion_tokens": int(completionTokens),
-			"total_tokens":      int(totalTokens),
-		}
+		var u TokenUsage
+		applyGeminiUsage(&u, usageMetadata)
+		result["usage"] = openAIUsageMap(&u)
 	}
 
 	return result
@@ -787,6 +777,12 @@ func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any,
 	result := map[string]any{
 		"object":  "chat.completion.chunk",
 		"choices": choices,
+	}
+
+	if usageMetadata, ok := geminiResp["usageMetadata"].(map[string]any); ok {
+		var u TokenUsage
+		applyGeminiUsage(&u, usageMetadata)
+		result["usage"] = openAIUsageMap(&u)
 	}
 
 	return result, isStop

@@ -197,17 +197,9 @@ func ChatResponseToCompactResponse(chatResp map[string]any, model string) (*dto.
 
 	// Extract usage
 	if usageRaw, ok := chatResp["usage"].(map[string]any); ok {
-		promptTokens, _ := usageRaw["prompt_tokens"].(float64)
-		completionTokens, _ := usageRaw["completion_tokens"].(float64)
-		totalTokens, _ := usageRaw["total_tokens"].(float64)
-		resp.Usage = &dto.ResponsesUsage{
-			InputTokens:  int(promptTokens),
-			OutputTokens: int(completionTokens),
-			TotalTokens:  int(totalTokens),
-		}
-		if resp.Usage.TotalTokens == 0 {
-			resp.Usage.TotalTokens = resp.Usage.InputTokens + resp.Usage.OutputTokens
-		}
+		var u TokenUsage
+		applyOpenAIUsage(&u, usageRaw)
+		resp.Usage = responsesUsageFromTokenUsage(&u)
 	}
 
 	return resp, nil

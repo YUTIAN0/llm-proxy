@@ -12,18 +12,63 @@ import (
 )
 
 type ModelStat struct {
-	Model        string
-	InputTokens  int64
-	OutputTokens int64
-	Requests     int64
+	Model                    string
+	InputTokens              int64
+	OutputTokens             int64
+	CacheReadTokens          int64
+	CacheCreationTokens      int64
+	ReasoningTokens          int64
+	InputAudioTokens         int64
+	InputImageTokens         int64
+	InputTextTokens          int64
+	OutputAudioTokens        int64
+	OutputTextTokens         int64
+	AcceptedPredictionTokens int64
+	RejectedPredictionTokens int64
+	ToolUsePromptTokens      int64
+	CacheTokensByModality    map[string]int64
+	ThoughtsTokensByModality map[string]int64
+	Requests                 int64
 }
 
 type KeyStat struct {
-	Name         string
-	InputTokens  int64
-	OutputTokens int64
-	Requests     int64
-	ModelStats   map[string]*ModelStat
+	Name                     string
+	InputTokens              int64
+	OutputTokens             int64
+	CacheReadTokens          int64
+	CacheCreationTokens      int64
+	ReasoningTokens          int64
+	InputAudioTokens         int64
+	InputImageTokens         int64
+	InputTextTokens          int64
+	OutputAudioTokens        int64
+	OutputTextTokens         int64
+	AcceptedPredictionTokens int64
+	RejectedPredictionTokens int64
+	ToolUsePromptTokens      int64
+	CacheTokensByModality    map[string]int64
+	ThoughtsTokensByModality map[string]int64
+	Requests                 int64
+	ModelStats               map[string]*ModelStat
+}
+
+// UsageStats carries normalized token counts for one request.
+type UsageStats struct {
+	InputTokens              int
+	OutputTokens             int
+	CacheReadTokens          int
+	CacheCreationTokens      int
+	ReasoningTokens          int
+	InputAudioTokens         int
+	InputImageTokens         int
+	InputTextTokens          int
+	OutputAudioTokens        int
+	OutputTextTokens         int
+	AcceptedPredictionTokens int
+	RejectedPredictionTokens int
+	ToolUsePromptTokens      int
+	CacheTokensByModality    map[string]int
+	ThoughtsTokensByModality map[string]int
 }
 
 type StatsManager struct {
@@ -111,17 +156,43 @@ func StatsSnapshot() map[string]any {
 		models := make(map[string]any, len(ks.ModelStats))
 		for model, ms := range ks.ModelStats {
 			models[model] = map[string]any{
-				"requests":      ms.Requests,
-				"input_tokens":  ms.InputTokens,
-				"output_tokens": ms.OutputTokens,
+				"requests":                    ms.Requests,
+				"input_tokens":                ms.InputTokens,
+				"output_tokens":               ms.OutputTokens,
+				"cache_read_tokens":           ms.CacheReadTokens,
+				"cache_creation_tokens":       ms.CacheCreationTokens,
+				"reasoning_tokens":            ms.ReasoningTokens,
+				"input_audio_tokens":          ms.InputAudioTokens,
+				"input_image_tokens":          ms.InputImageTokens,
+				"input_text_tokens":           ms.InputTextTokens,
+				"output_audio_tokens":         ms.OutputAudioTokens,
+				"output_text_tokens":          ms.OutputTextTokens,
+				"accepted_prediction_tokens":  ms.AcceptedPredictionTokens,
+				"rejected_prediction_tokens":  ms.RejectedPredictionTokens,
+				"tool_use_prompt_tokens":      ms.ToolUsePromptTokens,
+				"cache_tokens_by_modality":    copyModalityCounts(ms.CacheTokensByModality),
+				"thoughts_tokens_by_modality": copyModalityCounts(ms.ThoughtsTokensByModality),
 			}
 		}
 		result = append(result, map[string]any{
-			"name":          ks.Name,
-			"requests":      ks.Requests,
-			"input_tokens":  ks.InputTokens,
-			"output_tokens": ks.OutputTokens,
-			"models":        models,
+			"name":                        ks.Name,
+			"requests":                    ks.Requests,
+			"input_tokens":                ks.InputTokens,
+			"output_tokens":               ks.OutputTokens,
+			"cache_read_tokens":           ks.CacheReadTokens,
+			"cache_creation_tokens":       ks.CacheCreationTokens,
+			"reasoning_tokens":            ks.ReasoningTokens,
+			"input_audio_tokens":          ks.InputAudioTokens,
+			"input_image_tokens":          ks.InputImageTokens,
+			"input_text_tokens":           ks.InputTextTokens,
+			"output_audio_tokens":         ks.OutputAudioTokens,
+			"output_text_tokens":          ks.OutputTextTokens,
+			"accepted_prediction_tokens":  ks.AcceptedPredictionTokens,
+			"rejected_prediction_tokens":  ks.RejectedPredictionTokens,
+			"tool_use_prompt_tokens":      ks.ToolUsePromptTokens,
+			"cache_tokens_by_modality":    copyModalityCounts(ks.CacheTokensByModality),
+			"thoughts_tokens_by_modality": copyModalityCounts(ks.ThoughtsTokensByModality),
+			"models":                      models,
 		})
 	}
 	return map[string]any{
@@ -137,7 +208,36 @@ func getStatsManager() *StatsManager {
 	return sm
 }
 
+func mergeModalityCounts(dst map[string]int64, src map[string]int) map[string]int64 {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]int64, len(src))
+	}
+	for k, v := range src {
+		dst[k] += int64(v)
+	}
+	return dst
+}
+
+func copyModalityCounts(src map[string]int64) map[string]int64 {
+	if len(src) == 0 {
+		return map[string]int64{}
+	}
+	out := make(map[string]int64, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 func RecordStats(keyName, model string, inputTokens, outputTokens int) {
+	RecordUsage(keyName, model, UsageStats{InputTokens: inputTokens, OutputTokens: outputTokens})
+}
+
+// RecordUsage records normalized token usage and breakdowns for a key and model.
+func RecordUsage(keyName, model string, usage UsageStats) {
 	sm := getStatsManager()
 	if sm == nil {
 		return
@@ -156,8 +256,21 @@ func RecordStats(keyName, model string, inputTokens, outputTokens int) {
 		stat = &KeyStat{Name: keyName, ModelStats: make(map[string]*ModelStat)}
 		sm.keyStats[keyName] = stat
 	}
-	stat.InputTokens += int64(inputTokens)
-	stat.OutputTokens += int64(outputTokens)
+	stat.InputTokens += int64(usage.InputTokens)
+	stat.OutputTokens += int64(usage.OutputTokens)
+	stat.CacheReadTokens += int64(usage.CacheReadTokens)
+	stat.CacheCreationTokens += int64(usage.CacheCreationTokens)
+	stat.ReasoningTokens += int64(usage.ReasoningTokens)
+	stat.InputAudioTokens += int64(usage.InputAudioTokens)
+	stat.InputImageTokens += int64(usage.InputImageTokens)
+	stat.InputTextTokens += int64(usage.InputTextTokens)
+	stat.OutputAudioTokens += int64(usage.OutputAudioTokens)
+	stat.OutputTextTokens += int64(usage.OutputTextTokens)
+	stat.AcceptedPredictionTokens += int64(usage.AcceptedPredictionTokens)
+	stat.RejectedPredictionTokens += int64(usage.RejectedPredictionTokens)
+	stat.ToolUsePromptTokens += int64(usage.ToolUsePromptTokens)
+	stat.CacheTokensByModality = mergeModalityCounts(stat.CacheTokensByModality, usage.CacheTokensByModality)
+	stat.ThoughtsTokensByModality = mergeModalityCounts(stat.ThoughtsTokensByModality, usage.ThoughtsTokensByModality)
 	stat.Requests++
 
 	ms, ok := stat.ModelStats[model]
@@ -165,8 +278,21 @@ func RecordStats(keyName, model string, inputTokens, outputTokens int) {
 		ms = &ModelStat{Model: model}
 		stat.ModelStats[model] = ms
 	}
-	ms.InputTokens += int64(inputTokens)
-	ms.OutputTokens += int64(outputTokens)
+	ms.InputTokens += int64(usage.InputTokens)
+	ms.OutputTokens += int64(usage.OutputTokens)
+	ms.CacheReadTokens += int64(usage.CacheReadTokens)
+	ms.CacheCreationTokens += int64(usage.CacheCreationTokens)
+	ms.ReasoningTokens += int64(usage.ReasoningTokens)
+	ms.InputAudioTokens += int64(usage.InputAudioTokens)
+	ms.InputImageTokens += int64(usage.InputImageTokens)
+	ms.InputTextTokens += int64(usage.InputTextTokens)
+	ms.OutputAudioTokens += int64(usage.OutputAudioTokens)
+	ms.OutputTextTokens += int64(usage.OutputTextTokens)
+	ms.AcceptedPredictionTokens += int64(usage.AcceptedPredictionTokens)
+	ms.RejectedPredictionTokens += int64(usage.RejectedPredictionTokens)
+	ms.ToolUsePromptTokens += int64(usage.ToolUsePromptTokens)
+	ms.CacheTokensByModality = mergeModalityCounts(ms.CacheTokensByModality, usage.CacheTokensByModality)
+	ms.ThoughtsTokensByModality = mergeModalityCounts(ms.ThoughtsTokensByModality, usage.ThoughtsTokensByModality)
 	ms.Requests++
 	sm.windowReqs++
 	shouldPrint := false
@@ -213,14 +339,17 @@ func (sm *StatsManager) printAndReset() {
 
 	// Collect rows
 	type row struct {
-		key    string
-		model  string
-		reqs   int64
-		inTok  int64
-		outTok int64
+		key         string
+		model       string
+		reqs        int64
+		inTok       int64
+		outTok      int64
+		cacheRead   int64
+		cacheCreate int64
+		reasoning   int64
 	}
 	var rows []row
-	var totalInput, totalOutput, totalReqs int64
+	var totalInput, totalOutput, totalCacheRead, totalCacheCreate, totalReasoning, totalReqs int64
 
 	sortKeys := make([]string, 0, len(sm.keyStats))
 	for name := range sm.keyStats {
@@ -230,7 +359,10 @@ func (sm *StatsManager) printAndReset() {
 
 	for _, name := range sortKeys {
 		s := sm.keyStats[name]
-		rows = append(rows, row{key: s.Name, reqs: s.Requests, inTok: s.InputTokens, outTok: s.OutputTokens})
+		rows = append(rows, row{
+			key: s.Name, reqs: s.Requests, inTok: s.InputTokens, outTok: s.OutputTokens,
+			cacheRead: s.CacheReadTokens, cacheCreate: s.CacheCreationTokens, reasoning: s.ReasoningTokens,
+		})
 
 		if len(s.ModelStats) > 0 {
 			modelKeys := make([]string, 0, len(s.ModelStats))
@@ -241,12 +373,18 @@ func (sm *StatsManager) printAndReset() {
 
 			for _, m := range modelKeys {
 				ms := s.ModelStats[m]
-				rows = append(rows, row{model: ms.Model, reqs: ms.Requests, inTok: ms.InputTokens, outTok: ms.OutputTokens})
+				rows = append(rows, row{
+					model: ms.Model, reqs: ms.Requests, inTok: ms.InputTokens, outTok: ms.OutputTokens,
+					cacheRead: ms.CacheReadTokens, cacheCreate: ms.CacheCreationTokens, reasoning: ms.ReasoningTokens,
+				})
 			}
 		}
 
 		totalInput += s.InputTokens
 		totalOutput += s.OutputTokens
+		totalCacheRead += s.CacheReadTokens
+		totalCacheCreate += s.CacheCreationTokens
+		totalReasoning += s.ReasoningTokens
 		totalReqs += s.Requests
 	}
 
@@ -272,26 +410,27 @@ func (sm *StatsManager) printAndReset() {
 	b := &strings.Builder{}
 	b.WriteString(fmt.Sprintf("\n[stats] === %s ===\n", trigger))
 
-	border := fmt.Sprintf("[stats] +-%s+-%s+--------+------------+-------------+\n",
+	border := fmt.Sprintf("[stats] +-%s+-%s+--------+------------+-------------+------------+------------+------------+\n",
 		strings.Repeat("-", maxKey), strings.Repeat("-", maxModel))
 	b.WriteString(border)
-	b.WriteString(fmt.Sprintf("[stats] |-%s|-%s| %6s | %10s | %11s |\n",
-		strings.Repeat("-", maxKey), strings.Repeat("-", maxModel), "reqs", "in", "out"))
+	b.WriteString(fmt.Sprintf("[stats] |-%s|-%s| %6s | %10s | %11s | %10s | %10s | %10s |\n",
+		strings.Repeat("-", maxKey), strings.Repeat("-", maxModel),
+		"reqs", "in", "out", "cache_rd", "cache_wr", "reason"))
 	b.WriteString(border)
 
 	for _, r := range rows {
 		if r.key != "" {
-			b.WriteString(fmt.Sprintf("[stats] |%-*s| %-*s | %6d | %10d | %11d |\n",
-				maxKey, "api_key:"+r.key, maxModel, "", r.reqs, r.inTok, r.outTok))
+			b.WriteString(fmt.Sprintf("[stats] |%-*s| %-*s | %6d | %10d | %11d | %10d | %10d | %10d |\n",
+				maxKey, "api_key:"+r.key, maxModel, "", r.reqs, r.inTok, r.outTok, r.cacheRead, r.cacheCreate, r.reasoning))
 		} else {
-			b.WriteString(fmt.Sprintf("[stats] | %-*s| %-*s | %6d | %10d | %11d |\n",
-				maxKey, "", maxModel, "model:"+r.model, r.reqs, r.inTok, r.outTok))
+			b.WriteString(fmt.Sprintf("[stats] | %-*s| %-*s | %6d | %10d | %11d | %10d | %10d | %10d |\n",
+				maxKey, "", maxModel, "model:"+r.model, r.reqs, r.inTok, r.outTok, r.cacheRead, r.cacheCreate, r.reasoning))
 		}
 	}
 
 	b.WriteString(border)
-	b.WriteString(fmt.Sprintf("[stats] | %-*s| %-*s | %6d | %10d | %11d |\n",
-		maxKey, "(total)", maxModel, "", totalReqs, totalInput, totalOutput))
+	b.WriteString(fmt.Sprintf("[stats] | %-*s| %-*s | %6d | %10d | %11d | %10d | %10d | %10d |\n",
+		maxKey, "(total)", maxModel, "", totalReqs, totalInput, totalOutput, totalCacheRead, totalCacheCreate, totalReasoning))
 	b.WriteString(border)
 	b.WriteString("\n")
 

@@ -123,12 +123,7 @@ func (a *OpenAIAdaptor) streamResponse(c *gin.Context, resp *http.Response, info
 							info.UpstreamModel = m
 						}
 						if usage, ok := chunk["usage"].(map[string]any); ok {
-							if pt, ok := usage["prompt_tokens"].(float64); ok {
-								info.InputTokens = int(pt)
-							}
-							if ct, ok := usage["completion_tokens"].(float64); ok {
-								info.OutputTokens = int(ct)
-							}
+							applyOpenAIUsage(&info.TokenUsage, usage)
 						}
 					}
 					if !info.FirstTokenRecorded {

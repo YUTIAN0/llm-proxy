@@ -21,20 +21,24 @@ type Adaptor interface {
 
 // RelayInfo carries context for a single relay request.
 type RelayInfo struct {
-	Mode                   int
-	OriginModel            string
-	UpstreamModel          string
-	ChannelID              int
-	ChannelName            string
-	APIKey                 string
-	ClientAPIKey           string
-	ClientAPIKeyName       string
-	BaseURL                string
-	Format                 string
-	IsStream               bool
-	CustomHeaders          map[string]string
-	InputTokens            int
-	OutputTokens           int
+	Mode             int
+	Endpoint         string
+	Method           string
+	Format           string
+	UpstreamFormat   string
+	OriginModel      string
+	UpstreamModel    string
+	ChannelID        int
+	ChannelName      string
+	APIKey           string
+	ClientAPIKey     string
+	ClientAPIKeyName string
+	ClientIP         string
+	UserAgent        string
+	BaseURL          string
+	IsStream         bool
+	CustomHeaders    map[string]string
+	TokenUsage
 	PreCountTokens         int    // input tokens counted via tiktoken before sending to upstream
 	LastUpstreamStatusCode int    // HTTP status code from last upstream response, used by auto-detect
 	ThinkingLevel          string // "high", "medium", "low", "none", or "" (no suffix)
@@ -44,6 +48,14 @@ type RelayInfo struct {
 	FirstTokenRecorded     bool
 	FirstTokenLatency      time.Duration
 	RetryAfter             time.Duration // parsed Retry-After from the last upstream response
+	RetryCount             int
+	AttemptedChannels      []string
+	QueueDuration          time.Duration
+	UpstreamDuration       time.Duration
+	AttemptStartTime       time.Time
+	UpstreamErrorType      string
+	UpstreamErrorCode      string
+	AuditWritten           bool
 }
 
 // SSE event structs to maintain correct field order in JSON output.
@@ -157,8 +169,7 @@ type ClaudeStreamState struct {
 	Done              bool
 	MessageID         string
 	Model             string
-	InputTokens       int
-	OutputTokens      int
+	Usage             TokenUsage
 	SentMessageStart  bool
 	SentThinkingStart bool
 	SentTextStart     bool

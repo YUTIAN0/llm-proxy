@@ -40,6 +40,8 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 		debugLog("[RESPONSES DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
 		info.LastUpstreamStatusCode = 0
 		info.RetryAfter = 0
+		info.UpstreamErrorType = ""
+		info.UpstreamErrorCode = ""
 		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
 	}
 
@@ -80,6 +82,8 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 		logger.Fields{"model": upstreamModel, "channel": ch.Name})
 	info.LastUpstreamStatusCode = 0
 	info.RetryAfter = 0
+	info.UpstreamErrorType = ""
+	info.UpstreamErrorCode = ""
 	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
 }
 
@@ -100,6 +104,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses"
+	info.UpstreamFormat = "responses"
 	defer func() {
 		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
 	}()
@@ -143,6 +148,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	if isResponsesUnsupportedError(httpResp.StatusCode) {
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, bodyBytes)
 		debugLog("[PASSTHROUGH] upstream returned %d, falling back: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
@@ -153,6 +159,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, bodyBytes)
 		debugLog("[PASSTHROUGH] retryable upstream status %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
@@ -162,7 +169,8 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		info.LastUpstreamStatusCode = httpResp.StatusCode
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordUpstreamErrorBody(info, bodyBytes)
+		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(bodyBytes), "type": "upstream_error"}})
 		return nil
 	}
@@ -170,9 +178,13 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	// Success — forward response to client
 	if info.IsStream {
 		if streamErr := adaptor.streamPassthrough(c, httpResp, info); streamErr != nil {
+			if info.UpstreamErrorType == "" {
+				info.UpstreamErrorType = classifyStreamError(streamErr)
+			}
+			recordChannelStats(info, info.OriginModel)
 			return streamErr
 		}
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		return nil
 	}
 
@@ -184,25 +196,14 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	var result any
 	if json.Unmarshal(bodyBytes, &result) == nil {
 		if r, ok := result.(map[string]any); ok {
-			if usage, ok := r["usage"].(map[string]any); ok {
-				if v, ok := usage["input_tokens"].(float64); ok {
-					info.InputTokens = int(v)
-				} else if v, ok := usage["input_tokens"].(int); ok {
-					info.InputTokens = v
-				}
-				if v, ok := usage["output_tokens"].(float64); ok {
-					info.OutputTokens = int(v)
-				} else if v, ok := usage["output_tokens"].(int); ok {
-					info.OutputTokens = v
-				}
-			}
+			applyUsageFromResponseMap(&info.TokenUsage, r)
 		}
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, result)
 		return nil
 	}
 	// Fallback: return raw body
-	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	recordChannelStats(info, info.OriginModel)
 	c.Data(httpResp.StatusCode, "application/json", bodyBytes)
 	return nil
 }
@@ -227,6 +228,10 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 	}
 	if ch.Passthrough == "never" {
 		debugLog("[COMPACT DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
+		info.LastUpstreamStatusCode = 0
+		info.RetryAfter = 0
+		info.UpstreamErrorType = ""
+		info.UpstreamErrorCode = ""
 		return doCompactConversion(c, info, body, ch, model)
 	}
 
@@ -264,6 +269,8 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 			logger.Fields{"model": upstreamModel, "channel": ch.Name, "status": status})
 		info.LastUpstreamStatusCode = 0
 		info.RetryAfter = 0
+		info.UpstreamErrorType = ""
+		info.UpstreamErrorCode = ""
 		return doCompactConversion(c, info, body, ch, model)
 	}
 
@@ -280,6 +287,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses_compact"
+	info.UpstreamFormat = "responses_compact"
 	defer func() {
 		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
 	}()
@@ -324,6 +332,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, bodyBytes)
 		debugLog("[COMPACT] upstream returned %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
@@ -333,7 +342,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	if err != nil {
 		return err
 	}
-	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, result)
 	return nil
 }
@@ -353,6 +362,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	info.BaseURL = ch.BaseURL
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
+	info.UpstreamFormat = "openai"
 	defer func() {
 		logRelayResponse(info, &ResponsesCompactAdaptor{}, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
 	}()
@@ -418,6 +428,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	if shouldRetry(httpResp) {
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		respBody, _ := io.ReadAll(httpResp.Body)
+		recordUpstreamErrorBody(info, respBody)
 		logger.Request(info.RequestID).Warn("compact retry trigger",
 			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(respBody), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
@@ -429,7 +440,8 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordUpstreamErrorBody(info, respBody)
+		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(respBody), "type": "upstream_error"}})
 		return nil
 	}
@@ -437,7 +449,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	// Parse chat response
 	var chatResp map[string]any
 	if err := json.Unmarshal(respBody, &chatResp); err != nil {
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		recordChannelStats(info, info.OriginModel)
 		c.Data(httpResp.StatusCode, "application/json", respBody)
 		return nil
 	}
@@ -449,12 +461,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 
 	// Extract usage
-	if compactResp.Usage != nil {
-		info.InputTokens = compactResp.Usage.InputTokens
-		info.OutputTokens = compactResp.Usage.OutputTokens
-	}
+	applyResponsesUsage(&info.TokenUsage, compactResp.Usage)
 
-	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, compactResp)
 	return nil
 }

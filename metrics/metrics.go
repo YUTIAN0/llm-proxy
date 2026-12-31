@@ -33,6 +33,51 @@ type tokenKey struct {
 	model     string
 }
 
+type cacheTokenKey struct {
+	kind    string
+	channel string
+	model   string
+}
+
+type modelTokenKey struct {
+	channel string
+	model   string
+}
+
+type modalityTokenKey struct {
+	direction string
+	modality  string
+	channel   string
+	model     string
+}
+
+type predictionTokenKey struct {
+	kind    string
+	channel string
+	model   string
+}
+
+type modelModalityKey struct {
+	modality string
+	channel  string
+	model    string
+}
+
+// TokenDetails carries fine-grained token breakdowns recorded alongside the
+// normalized input/output totals.
+type TokenDetails struct {
+	InputAudioTokens         int
+	InputImageTokens         int
+	InputTextTokens          int
+	OutputAudioTokens        int
+	OutputTextTokens         int
+	AcceptedPredictionTokens int
+	RejectedPredictionTokens int
+	ToolUsePromptTokens      int
+	CacheTokensByModality    map[string]int
+	ThoughtsTokensByModality map[string]int
+}
+
 type retryKey struct {
 	channel string
 	reason  string
@@ -82,6 +127,12 @@ type Collectors struct {
 	upstreamDuration  *histogram
 	firstTokenLatency *histogram
 	tokens            counterMap[tokenKey]
+	cacheTokens       counterMap[cacheTokenKey]
+	reasoningTokens   counterMap[modelTokenKey]
+	modalityTokens    counterMap[modalityTokenKey]
+	predictionTokens  counterMap[predictionTokenKey]
+	cacheModality     counterMap[modelModalityKey]
+	reasoningModality counterMap[modelModalityKey]
 	retries           counterMap[retryKey]
 	rateLimited       map[string]uint64
 	configReloads     map[string]uint64
@@ -101,6 +152,12 @@ func NewCollectors() *Collectors {
 		upstreamDuration:  newHistogram(),
 		firstTokenLatency: newHistogram(),
 		tokens:            make(counterMap[tokenKey]),
+		cacheTokens:       make(counterMap[cacheTokenKey]),
+		reasoningTokens:   make(counterMap[modelTokenKey]),
+		modalityTokens:    make(counterMap[modalityTokenKey]),
+		predictionTokens:  make(counterMap[predictionTokenKey]),
+		cacheModality:     make(counterMap[modelModalityKey]),
+		reasoningModality: make(counterMap[modelModalityKey]),
 		retries:           make(counterMap[retryKey]),
 		rateLimited:       make(map[string]uint64),
 		configReloads:     make(map[string]uint64),
@@ -168,7 +225,16 @@ func ObserveFirstToken(duration time.Duration) {
 
 // AddTokens records input/output token usage.
 func AddTokens(channel, model string, input, output int) {
-	if input <= 0 && output <= 0 {
+	AddTokenUsage(channel, model, input, output, 0, 0, 0)
+}
+
+// AddTokenUsage records normalized token usage along with cache read/write and
+// reasoning breakdowns. Cache tokens are subsets of input tokens and reasoning
+// tokens are a subset of output tokens. Optional TokenDetails record
+// fine-grained modality, prediction, tool-use and per-modality cache/reasoning
+// counts.
+func AddTokenUsage(channel, model string, input, output, cacheRead, cacheCreation, reasoning int, details ...TokenDetails) {
+	if input <= 0 && output <= 0 && cacheRead <= 0 && cacheCreation <= 0 && reasoning <= 0 && len(details) == 0 {
 		return
 	}
 	c := defaultCollectors
@@ -178,6 +244,44 @@ func AddTokens(channel, model string, input, output int) {
 	}
 	if output > 0 {
 		c.tokens[tokenKey{direction: "output", channel: channel, model: model}] += uint64(output)
+	}
+	if cacheRead > 0 {
+		c.cacheTokens[cacheTokenKey{kind: "read", channel: channel, model: model}] += uint64(cacheRead)
+	}
+	if cacheCreation > 0 {
+		c.cacheTokens[cacheTokenKey{kind: "creation", channel: channel, model: model}] += uint64(cacheCreation)
+	}
+	if reasoning > 0 {
+		c.reasoningTokens[modelTokenKey{channel: channel, model: model}] += uint64(reasoning)
+	}
+	for _, d := range details {
+		addModality := func(direction, modality string, n int) {
+			if n > 0 {
+				c.modalityTokens[modalityTokenKey{direction: direction, modality: modality, channel: channel, model: model}] += uint64(n)
+			}
+		}
+		addModality("input", "audio", d.InputAudioTokens)
+		addModality("input", "image", d.InputImageTokens)
+		addModality("input", "text", d.InputTextTokens)
+		addModality("output", "audio", d.OutputAudioTokens)
+		addModality("output", "text", d.OutputTextTokens)
+		addModality("input", "tool_use", d.ToolUsePromptTokens)
+		if d.AcceptedPredictionTokens > 0 {
+			c.predictionTokens[predictionTokenKey{kind: "accepted", channel: channel, model: model}] += uint64(d.AcceptedPredictionTokens)
+		}
+		if d.RejectedPredictionTokens > 0 {
+			c.predictionTokens[predictionTokenKey{kind: "rejected", channel: channel, model: model}] += uint64(d.RejectedPredictionTokens)
+		}
+		for modality, n := range d.CacheTokensByModality {
+			if n > 0 {
+				c.cacheModality[modelModalityKey{modality: strings.ToUpper(modality), channel: channel, model: model}] += uint64(n)
+			}
+		}
+		for modality, n := range d.ThoughtsTokensByModality {
+			if n > 0 {
+				c.reasoningModality[modelModalityKey{modality: strings.ToUpper(modality), channel: channel, model: model}] += uint64(n)
+			}
+		}
 	}
 	c.mu.Unlock()
 }
@@ -240,16 +344,29 @@ func SetCircuitBreakerState(channel, model, state string) {
 
 // Snapshot is a JSON-friendly summary used by the admin stats endpoint.
 type Snapshot struct {
-	InFlight      int64             `json:"in_flight"`
-	Requests      uint64            `json:"requests"`
-	Errors        uint64            `json:"errors"`
-	TokensIn      uint64            `json:"tokens_in"`
-	TokensOut     uint64            `json:"tokens_out"`
-	Retries       uint64            `json:"retries"`
-	RateLimited   uint64            `json:"rate_limited"`
-	ChannelHealth map[string]string `json:"channel_health"`
-	CircuitStates map[string]string `json:"circuit_states"`
-	ConfigReloads map[string]uint64 `json:"config_reloads"`
+	InFlight                  int64             `json:"in_flight"`
+	Requests                  uint64            `json:"requests"`
+	Errors                    uint64            `json:"errors"`
+	TokensIn                  uint64            `json:"tokens_in"`
+	TokensOut                 uint64            `json:"tokens_out"`
+	TokensCacheRead           uint64            `json:"tokens_cache_read"`
+	TokensCacheCreation       uint64            `json:"tokens_cache_creation"`
+	TokensReasoning           uint64            `json:"tokens_reasoning"`
+	TokensInputAudio          uint64            `json:"tokens_input_audio"`
+	TokensInputImage          uint64            `json:"tokens_input_image"`
+	TokensInputText           uint64            `json:"tokens_input_text"`
+	TokensOutputAudio         uint64            `json:"tokens_output_audio"`
+	TokensOutputText          uint64            `json:"tokens_output_text"`
+	TokensAcceptedPrediction  uint64            `json:"tokens_accepted_prediction"`
+	TokensRejectedPrediction  uint64            `json:"tokens_rejected_prediction"`
+	TokensToolUsePrompt       uint64            `json:"tokens_tool_use_prompt"`
+	TokensCacheByModality     map[string]uint64 `json:"tokens_cache_by_modality,omitempty"`
+	TokensReasoningByModality map[string]uint64 `json:"tokens_reasoning_by_modality,omitempty"`
+	Retries                   uint64            `json:"retries"`
+	RateLimited               uint64            `json:"rate_limited"`
+	ChannelHealth             map[string]string `json:"channel_health"`
+	CircuitStates             map[string]string `json:"circuit_states"`
+	ConfigReloads             map[string]uint64 `json:"config_reloads"`
 }
 
 func GetSnapshot() Snapshot {
@@ -274,6 +391,57 @@ func GetSnapshot() Snapshot {
 		} else {
 			s.TokensOut += v
 		}
+	}
+	for k, v := range c.cacheTokens {
+		if k.kind == "read" {
+			s.TokensCacheRead += v
+		} else {
+			s.TokensCacheCreation += v
+		}
+	}
+	for _, v := range c.reasoningTokens {
+		s.TokensReasoning += v
+	}
+	for k, v := range c.modalityTokens {
+		switch k.modality {
+		case "audio":
+			if k.direction == "input" {
+				s.TokensInputAudio += v
+			} else {
+				s.TokensOutputAudio += v
+			}
+		case "image":
+			if k.direction == "input" {
+				s.TokensInputImage += v
+			}
+		case "text":
+			if k.direction == "input" {
+				s.TokensInputText += v
+			} else {
+				s.TokensOutputText += v
+			}
+		case "tool_use":
+			s.TokensToolUsePrompt += v
+		}
+	}
+	for k, v := range c.predictionTokens {
+		if k.kind == "accepted" {
+			s.TokensAcceptedPrediction += v
+		} else {
+			s.TokensRejectedPrediction += v
+		}
+	}
+	for k, v := range c.cacheModality {
+		if s.TokensCacheByModality == nil {
+			s.TokensCacheByModality = make(map[string]uint64)
+		}
+		s.TokensCacheByModality[k.modality] += v
+	}
+	for k, v := range c.reasoningModality {
+		if s.TokensReasoningByModality == nil {
+			s.TokensReasoningByModality = make(map[string]uint64)
+		}
+		s.TokensReasoningByModality[k.modality] += v
 	}
 	for _, v := range c.retries {
 		s.Retries += v
@@ -322,6 +490,30 @@ func (c *Collectors) Write(w io.Writer) error {
 	tokens := make(map[tokenKey]uint64, len(c.tokens))
 	for k, v := range c.tokens {
 		tokens[k] = v
+	}
+	cacheTokens := make(map[cacheTokenKey]uint64, len(c.cacheTokens))
+	for k, v := range c.cacheTokens {
+		cacheTokens[k] = v
+	}
+	reasoningTokens := make(map[modelTokenKey]uint64, len(c.reasoningTokens))
+	for k, v := range c.reasoningTokens {
+		reasoningTokens[k] = v
+	}
+	modalityTokens := make(map[modalityTokenKey]uint64, len(c.modalityTokens))
+	for k, v := range c.modalityTokens {
+		modalityTokens[k] = v
+	}
+	predictionTokens := make(map[predictionTokenKey]uint64, len(c.predictionTokens))
+	for k, v := range c.predictionTokens {
+		predictionTokens[k] = v
+	}
+	cacheModality := make(map[modelModalityKey]uint64, len(c.cacheModality))
+	for k, v := range c.cacheModality {
+		cacheModality[k] = v
+	}
+	reasoningModality := make(map[modelModalityKey]uint64, len(c.reasoningModality))
+	for k, v := range c.reasoningModality {
+		reasoningModality[k] = v
 	}
 	retries := make(map[retryKey]uint64, len(c.retries))
 	for k, v := range c.retries {
@@ -397,6 +589,60 @@ func (c *Collectors) Write(w io.Writer) error {
 	for _, k := range sortedTokenKeys(tokens) {
 		fmt.Fprintf(&b, "llm_proxy_tokens_total{direction=%s,channel=%s,model=%s} %d\n",
 			quote(k.direction), quote(k.channel), quote(k.model), tokens[k])
+	}
+
+	if len(cacheTokens) > 0 {
+		b.WriteString("# HELP llm_proxy_cache_tokens_total Cached prompt tokens by type (subset of input tokens).\n")
+		b.WriteString("# TYPE llm_proxy_cache_tokens_total counter\n")
+		for _, k := range sortedCacheTokenKeys(cacheTokens) {
+			fmt.Fprintf(&b, "llm_proxy_cache_tokens_total{type=%s,channel=%s,model=%s} %d\n",
+				quote(k.kind), quote(k.channel), quote(k.model), cacheTokens[k])
+		}
+	}
+
+	if len(reasoningTokens) > 0 {
+		b.WriteString("# HELP llm_proxy_reasoning_tokens_total Reasoning output tokens (subset of output tokens).\n")
+		b.WriteString("# TYPE llm_proxy_reasoning_tokens_total counter\n")
+		for _, k := range sortedModelTokenKeys(reasoningTokens) {
+			fmt.Fprintf(&b, "llm_proxy_reasoning_tokens_total{channel=%s,model=%s} %d\n",
+				quote(k.channel), quote(k.model), reasoningTokens[k])
+		}
+	}
+
+	if len(modalityTokens) > 0 {
+		b.WriteString("# HELP llm_proxy_modality_tokens_total Fine-grained token counts by direction and modality.\n")
+		b.WriteString("# TYPE llm_proxy_modality_tokens_total counter\n")
+		for _, k := range sortedModalityTokenKeys(modalityTokens) {
+			fmt.Fprintf(&b, "llm_proxy_modality_tokens_total{direction=%s,modality=%s,channel=%s,model=%s} %d\n",
+				quote(k.direction), quote(k.modality), quote(k.channel), quote(k.model), modalityTokens[k])
+		}
+	}
+
+	if len(predictionTokens) > 0 {
+		b.WriteString("# HELP llm_proxy_prediction_tokens_total Speculative decoding prediction tokens by outcome.\n")
+		b.WriteString("# TYPE llm_proxy_prediction_tokens_total counter\n")
+		for _, k := range sortedPredictionTokenKeys(predictionTokens) {
+			fmt.Fprintf(&b, "llm_proxy_prediction_tokens_total{type=%s,channel=%s,model=%s} %d\n",
+				quote(k.kind), quote(k.channel), quote(k.model), predictionTokens[k])
+		}
+	}
+
+	if len(cacheModality) > 0 {
+		b.WriteString("# HELP llm_proxy_cache_modality_tokens_total Cached input tokens by modality.\n")
+		b.WriteString("# TYPE llm_proxy_cache_modality_tokens_total counter\n")
+		for _, k := range sortedModelModalityKeys(cacheModality) {
+			fmt.Fprintf(&b, "llm_proxy_cache_modality_tokens_total{modality=%s,channel=%s,model=%s} %d\n",
+				quote(k.modality), quote(k.channel), quote(k.model), cacheModality[k])
+		}
+	}
+
+	if len(reasoningModality) > 0 {
+		b.WriteString("# HELP llm_proxy_reasoning_modality_tokens_total Reasoning tokens by modality.\n")
+		b.WriteString("# TYPE llm_proxy_reasoning_modality_tokens_total counter\n")
+		for _, k := range sortedModelModalityKeys(reasoningModality) {
+			fmt.Fprintf(&b, "llm_proxy_reasoning_modality_tokens_total{modality=%s,channel=%s,model=%s} %d\n",
+				quote(k.modality), quote(k.channel), quote(k.model), reasoningModality[k])
+		}
 	}
 
 	b.WriteString("# HELP llm_proxy_retries_total Total retry attempts.\n")
@@ -549,6 +795,91 @@ func sortedRetryKeys(m map[retryKey]uint64) []retryKey {
 			return keys[i].channel < keys[j].channel
 		}
 		return keys[i].reason < keys[j].reason
+	})
+	return keys
+}
+
+func sortedCacheTokenKeys(m map[cacheTokenKey]uint64) []cacheTokenKey {
+	keys := make([]cacheTokenKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].kind != keys[j].kind {
+			return keys[i].kind < keys[j].kind
+		}
+		if keys[i].channel != keys[j].channel {
+			return keys[i].channel < keys[j].channel
+		}
+		return keys[i].model < keys[j].model
+	})
+	return keys
+}
+
+func sortedModelTokenKeys(m map[modelTokenKey]uint64) []modelTokenKey {
+	keys := make([]modelTokenKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].channel != keys[j].channel {
+			return keys[i].channel < keys[j].channel
+		}
+		return keys[i].model < keys[j].model
+	})
+	return keys
+}
+
+func sortedModalityTokenKeys(m map[modalityTokenKey]uint64) []modalityTokenKey {
+	keys := make([]modalityTokenKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].direction != keys[j].direction {
+			return keys[i].direction < keys[j].direction
+		}
+		if keys[i].modality != keys[j].modality {
+			return keys[i].modality < keys[j].modality
+		}
+		if keys[i].channel != keys[j].channel {
+			return keys[i].channel < keys[j].channel
+		}
+		return keys[i].model < keys[j].model
+	})
+	return keys
+}
+
+func sortedPredictionTokenKeys(m map[predictionTokenKey]uint64) []predictionTokenKey {
+	keys := make([]predictionTokenKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].kind != keys[j].kind {
+			return keys[i].kind < keys[j].kind
+		}
+		if keys[i].channel != keys[j].channel {
+			return keys[i].channel < keys[j].channel
+		}
+		return keys[i].model < keys[j].model
+	})
+	return keys
+}
+
+func sortedModelModalityKeys(m map[modelModalityKey]uint64) []modelModalityKey {
+	keys := make([]modelModalityKey, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].modality != keys[j].modality {
+			return keys[i].modality < keys[j].modality
+		}
+		if keys[i].channel != keys[j].channel {
+			return keys[i].channel < keys[j].channel
+		}
+		return keys[i].model < keys[j].model
 	})
 	return keys
 }
