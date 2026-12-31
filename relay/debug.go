@@ -2,12 +2,10 @@ package relay
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/llm-proxy/logger"
 )
-
 
 func isDebugEnabled() bool {
 	return logger.IsDebug()
@@ -51,7 +49,7 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 
 	apiKeyTag := info.ClientAPIKeyName
 	if apiKeyTag == "" {
-		apiKeyTag = info.ClientAPIKey
+		apiKeyTag = maskAPIKey(info.ClientAPIKey)
 	}
 
 	modelTag := info.OriginModel
@@ -60,14 +58,14 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 	}
 
 	fields := logger.Fields{
-		"format":    fmt.Sprintf("%s->%s", clientFormat, upstreamFormat),
-		"channel":   info.ChannelName,
-		"model":     modelTag,
-		"status":    statusCode,
-		"in_tokens": info.InputTokens,
+		"format":     fmt.Sprintf("%s->%s", clientFormat, upstreamFormat),
+		"channel":    info.ChannelName,
+		"model":      modelTag,
+		"status":     statusCode,
+		"in_tokens":  info.InputTokens,
 		"out_tokens": info.OutputTokens,
-		"duration":  duration,
-		"api_key":   apiKeyTag,
+		"duration":   duration,
+		"api_key":    apiKeyTag,
 	}
 
 	if info.IsStream {
@@ -114,19 +112,13 @@ func writeAuditLog(info *RelayInfo, statusCode int, duration time.Duration, err 
 	_ = logger.WriteAudit(entry, globalCfg.Log.AuditFile)
 }
 
-// extractModelFromPath extracts model name from Gemini-style URL paths.
-//nolint:unused
-func extractModelFromPath(fullPath string) string {
-	path := fullPath
-	for _, prefix := range []string{"/v1beta/", "/v1/"} {
-		if strings.HasPrefix(path, prefix) {
-			path = strings.TrimPrefix(path, prefix)
-			break
-		}
+// maskAPIKey redacts an API key so raw credentials never appear in logs.
+func maskAPIKey(key string) string {
+	if key == "" {
+		return "(none)"
 	}
-	path = strings.TrimPrefix(path, "models/")
-	if idx := strings.LastIndex(path, ":"); idx > 0 {
-		return path[:idx]
+	if len(key) <= 8 {
+		return "***"
 	}
-	return path
+	return key[:3] + "..." + key[len(key)-4:]
 }

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"strings"
 )
 
 // Rotator implements io.Writer with file rotation
@@ -76,20 +75,23 @@ func (r *Rotator) Write(p []byte) (int, error) {
 
 // rotate performs the file rotation
 func (r *Rotator) rotate() error {
-	r.file.Close()
+	_ = r.file.Close()
 
 	// Delete oldest file
 	oldest := fmt.Sprintf("%s.%d", r.path, r.maxFiles)
-	os.Remove(oldest)
+	_ = os.Remove(oldest)
 
-	// Shift existing files
-	for i := r.maxFiles - 1; i >= 1; i-- {
+	// Shift existing files: path -> path.1 -> path.2 -> ... -> path.maxFiles
+	for i := r.maxFiles; i >= 1; i-- {
 		src := r.path
 		if i > 1 {
 			src = fmt.Sprintf("%s.%d", r.path, i-1)
 		}
 		dst := fmt.Sprintf("%s.%d", r.path, i)
-		_ = os.Rename(src, dst)
+		if err := os.Rename(src, dst); err != nil && !os.IsNotExist(err) {
+			// Best effort: continue shifting remaining files
+			continue
+		}
 	}
 
 	// Create new file
@@ -109,25 +111,5 @@ func (r *Rotator) Close() {
 	defer r.mu.Unlock()
 	if r.file != nil {
 		r.file.Close()
-	}
-}
-
-// FormatSize formats a size string like "100MB" into bytes
-func FormatSize(s string) int64 {
-	var val int64
-	var unit string
-	_, err := fmt.Sscanf(s, "%d%s", &val, &unit)
-	if err != nil {
-		return 100 * 1024 * 1024
-	}
-	switch strings.ToUpper(unit) {
-	case "KB":
-		return val * 1024
-	case "MB":
-		return val * 1024 * 1024
-	case "GB":
-		return val * 1024 * 1024 * 1024
-	default:
-		return val
 	}
 }

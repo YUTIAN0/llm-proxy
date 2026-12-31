@@ -35,8 +35,8 @@ type RelayInfo struct {
 	CustomHeaders          map[string]string
 	InputTokens            int
 	OutputTokens           int
-	PreCountTokens         int // input tokens counted via tiktoken before sending to upstream
-	LastUpstreamStatusCode int // HTTP status code from last upstream response, used by auto-detect
+	PreCountTokens         int    // input tokens counted via tiktoken before sending to upstream
+	LastUpstreamStatusCode int    // HTTP status code from last upstream response, used by auto-detect
 	ThinkingLevel          string // "high", "medium", "low", "none", or "" (no suffix)
 	RequestID              string
 	StartTime              time.Time
@@ -87,8 +87,8 @@ type MessageUsage struct {
 }
 
 type MessageDeltaEvent struct {
-	Type  string             `json:"type"`
-	Usage MessageDeltaUsage  `json:"usage"`
+	Type  string              `json:"type"`
+	Usage MessageDeltaUsage   `json:"usage"`
 	Delta MessageDeltaContent `json:"delta"`
 }
 
@@ -163,6 +163,8 @@ type ClaudeStreamState struct {
 	SentTextStart     bool
 	SentMessageStop   bool
 	InThinkTag        bool
+	PendingText       string
+	StopReason        string
 	ToolBlocks        map[int]*ToolBlockState
 }
 
@@ -172,26 +174,6 @@ type ToolBlockState struct {
 	Name      string
 	Started   bool
 	Arguments string
-}
-
-// GeminiStreamState tracks state across Gemini SSE events.
-type GeminiStreamState struct {
-	Index             int
-	LastMessageType   LastMessageType
-	ToolCallBaseIndex int
-	ToolCallMaxOffset int
-	MessageID         string
-	Model             string
-	InputTokens       int
-	OutputTokens      int
-	SentMessageStart  bool
-	SentMessageStop   bool
-	HasToolUse        bool
-	IsStop            bool
-	FinishReason      string
-	AccumulatedText   string
-	AccumulatedThought string
-	ToolBlocks        map[int]*ToolBlockState
 }
 
 // GetAdaptorByFormat returns the appropriate adaptor for the given format.

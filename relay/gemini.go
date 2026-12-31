@@ -95,6 +95,9 @@ func CovertOpenAI2Gemini(openaiReq *dto.OpenAIChatRequest) (map[string]any, erro
 	// Messages → contents + systemInstruction
 	var systemParts []string
 	contents := make([]map[string]any, 0)
+	// Map tool_call_id → function name so tool results can carry the name
+	// Gemini's functionResponse requires (OpenAI only references the call id).
+	toolCallNames := make(map[string]string)
 
 	for _, msg := range openaiReq.Messages {
 		switch msg.Role {
@@ -104,6 +107,11 @@ func CovertOpenAI2Gemini(openaiReq *dto.OpenAIChatRequest) (map[string]any, erro
 				systemParts = append(systemParts, text)
 			}
 		case "assistant":
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" && tc.Function.Name != "" {
+					toolCallNames[tc.ID] = tc.Function.Name
+				}
+			}
 			parts := convertOpenAIMessageToGeminiParts(msg, "model")
 			if len(parts) > 0 {
 				contents = append(contents, map[string]any{
@@ -113,11 +121,16 @@ func CovertOpenAI2Gemini(openaiReq *dto.OpenAIChatRequest) (map[string]any, erro
 			}
 		case "tool":
 			// Tool result → user message with functionResponse
-			name := msg.ToolCallID
+			name := toolCallNames[msg.ToolCallID]
+			if name == "" {
+				name = msg.Name
+			}
+			if name == "" {
+				name = strings.TrimPrefix(msg.ToolCallID, "call_")
+			}
 			if name == "" {
 				name = "unknown_tool"
 			}
-			name = strings.TrimPrefix(name, "call_")
 			respContent := extractTextContent(msg.Content)
 			// Try to parse as JSON object
 			var respObj map[string]any
@@ -146,7 +159,19 @@ func CovertOpenAI2Gemini(openaiReq *dto.OpenAIChatRequest) (map[string]any, erro
 		}
 	}
 
-	geminiReq["contents"] = contents
+	// Gemini expects alternating roles; merge consecutive same-role turns such as
+	// multiple tool results or consecutive user messages into one content entry.
+	mergedContents := make([]map[string]any, 0, len(contents))
+	for _, content := range contents {
+		if n := len(mergedContents); n > 0 && mergedContents[n-1]["role"] == content["role"] {
+			prevParts, _ := mergedContents[n-1]["parts"].([]map[string]any)
+			curParts, _ := content["parts"].([]map[string]any)
+			mergedContents[n-1]["parts"] = append(prevParts, curParts...)
+			continue
+		}
+		mergedContents = append(mergedContents, content)
+	}
+	geminiReq["contents"] = mergedContents
 
 	if len(systemParts) > 0 {
 		geminiReq["systemInstruction"] = map[string]any{
@@ -179,13 +204,160 @@ func convertOpenAIMessageToGeminiParts(msg dto.OpenAIMessage, role string) []map
 		}
 	}
 
-	// Handle content
-	text := extractTextContent(msg.Content)
-	if text != "" {
-		parts = append(parts, map[string]any{"text": text})
+	// Handle content (text and images)
+	contentParts := convertOpenAIContentToGeminiParts(msg.Content)
+	if len(contentParts) == 0 {
+		if text := extractTextContent(msg.Content); text != "" {
+			contentParts = []map[string]any{{"text": text}}
+		}
 	}
+	parts = append(parts, contentParts...)
 
 	return parts
+}
+
+// convertOpenAIContentToGeminiParts converts OpenAI text/image content parts to Gemini parts.
+func convertOpenAIContentToGeminiParts(content any) []map[string]any {
+	switch c := content.(type) {
+	case string:
+		if c != "" {
+			return []map[string]any{{"text": c}}
+		}
+	case []any:
+		parts := make([]map[string]any, 0, len(c))
+		for _, raw := range c {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				if s, ok := raw.(string); ok && s != "" {
+					parts = append(parts, map[string]any{"text": s})
+				}
+				continue
+			}
+			partType, _ := m["type"].(string)
+			switch partType {
+			case "text", "input_text", "output_text":
+				if t, _ := m["text"].(string); t != "" {
+					parts = append(parts, map[string]any{"text": t})
+				}
+			case "image_url", "input_image", "image":
+				if img := openAIImagePartToGemini(m); img != nil {
+					parts = append(parts, img)
+				}
+			default:
+				if t, _ := m["text"].(string); t != "" {
+					parts = append(parts, map[string]any{"text": t})
+				}
+			}
+		}
+		return parts
+	case []dto.MediaContent:
+		parts := make([]map[string]any, 0, len(c))
+		for _, mc := range c {
+			switch mc.Type {
+			case "text":
+				if mc.Text != "" {
+					parts = append(parts, map[string]any{"text": mc.Text})
+				}
+			case "image_url":
+				if mc.ImageURL != nil && mc.ImageURL.URL != "" {
+					if img := imageURLToGeminiPart(mc.ImageURL.URL); img != nil {
+						parts = append(parts, img)
+					}
+				}
+			}
+		}
+		return parts
+	}
+	return nil
+}
+
+// openAIImageURL extracts the image URL from an OpenAI-compatible content part.
+func openAIImageURL(part map[string]any) string {
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		if u, _ := v["url"].(string); u != "" {
+			return u
+		}
+	}
+	if u, _ := part["url"].(string); u != "" {
+		return u
+	}
+	if source, ok := part["source"].(map[string]any); ok {
+		if s, _ := source["url"].(string); s != "" {
+			return s
+		}
+		if mediaType, _ := source["media_type"].(string); mediaType != "" {
+			if data, _ := source["data"].(string); data != "" {
+				return fmt.Sprintf("data:%s;base64,%s", mediaType, data)
+			}
+		}
+	}
+	return ""
+}
+
+func openAIImagePartToGemini(part map[string]any) map[string]any {
+	u := openAIImageURL(part)
+	if u == "" {
+		return nil
+	}
+	return imageURLToGeminiPart(u)
+}
+
+func imageURLToGeminiPart(u string) map[string]any {
+	if mimeType, data, ok := dataURLToInlineData(u); ok {
+		return map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": mimeType,
+				"data":     data,
+			},
+		}
+	}
+	return map[string]any{
+		"fileData": map[string]any{
+			"mimeType": guessImageMimeType(u),
+			"fileUri":  u,
+		},
+	}
+}
+
+func dataURLToInlineData(u string) (mimeType, data string, ok bool) {
+	if !strings.HasPrefix(u, "data:") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(u, "data:")
+	comma := strings.Index(rest, ",")
+	if comma < 0 {
+		return "", "", false
+	}
+	meta := rest[:comma]
+	payload := rest[comma+1:]
+	if !strings.Contains(meta, ";base64") || payload == "" {
+		return "", "", false
+	}
+	mimeType = strings.Split(meta, ";")[0]
+	if mimeType == "" {
+		return "", "", false
+	}
+	return mimeType, payload, true
+}
+
+func guessImageMimeType(u string) string {
+	if idx := strings.IndexAny(u, "?#"); idx >= 0 {
+		u = u[:idx]
+	}
+	lower := strings.ToLower(u)
+	switch {
+	case strings.HasSuffix(lower, ".png"):
+		return "image/png"
+	case strings.HasSuffix(lower, ".gif"):
+		return "image/gif"
+	case strings.HasSuffix(lower, ".webp"):
+		return "image/webp"
+	default:
+		return "image/jpeg"
+	}
 }
 
 // extractTextContent extracts text from OpenAI message content (string or array).
@@ -233,10 +405,15 @@ func convertToolChoiceToGeminiConfig(toolChoice any) map[string]any {
 	case map[string]any:
 		if tcType, ok := tc["type"].(string); ok && tcType == "function" {
 			fcc["mode"] = "ANY"
+			name := ""
 			if fn, ok := tc["function"].(map[string]any); ok {
-				if name, ok := fn["name"].(string); ok && name != "" {
-					fcc["allowedFunctionNames"] = []string{name}
-				}
+				name, _ = fn["name"].(string)
+			}
+			if name == "" {
+				name, _ = tc["name"].(string)
+			}
+			if name != "" {
+				fcc["allowedFunctionNames"] = []string{name}
 			}
 		}
 	}
@@ -333,20 +510,6 @@ func GeminiFinishReasonToOpenAI(reason string) string {
 		return "content_filter"
 	default:
 		return "stop"
-	}
-}
-
-// GeminiFinishReasonToClaude maps Gemini finish reasons to Claude stop_reason.
-func GeminiFinishReasonToClaude(reason string) string {
-	switch reason {
-	case "STOP":
-		return "end_turn"
-	case "MAX_TOKENS":
-		return "max_tokens"
-	case "SAFETY", "RECITATION", "SPII", "BLOCKLIST", "PROHIBITED_CONTENT":
-		return "end_turn"
-	default:
-		return "end_turn"
 	}
 }
 
@@ -459,99 +622,6 @@ func ResponseGeminiChat2OpenAI(geminiResp map[string]any, model string) map[stri
 	return result
 }
 
-// ResponseGeminiChat2Claude converts a Gemini GenerateContentResponse to Claude Messages format.
-func ResponseGeminiChat2Claude(geminiResp map[string]any, model string) map[string]any {
-	candidates, _ := geminiResp["candidates"].([]any)
-	usageMetadata, _ := geminiResp["usageMetadata"].(map[string]any)
-
-	content := make([]map[string]any, 0)
-	stopReason := "end_turn"
-
-	for _, c := range candidates {
-		candidate, ok := c.(map[string]any)
-		if !ok {
-			continue
-		}
-
-		contentMap, _ := candidate["content"].(map[string]any)
-		parts, _ := contentMap["parts"].([]any)
-
-		for _, p := range parts {
-			part, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-
-			// Function call
-			if fc, ok := part["functionCall"].(map[string]any); ok {
-				name, _ := fc["name"].(string)
-				args, _ := fc["args"].(map[string]any)
-				content = append(content, map[string]any{
-					"type":  "tool_use",
-					"id":    fmt.Sprintf("toolu_%s", name),
-					"name":  name,
-					"input": args,
-				})
-				stopReason = "tool_use"
-				continue
-			}
-
-			// Thought part
-			if thought, ok := part["thought"].(bool); ok && thought {
-				if t, ok := part["text"].(string); ok {
-					content = append(content, map[string]any{
-						"type":     "thinking",
-						"thinking": t,
-					})
-				}
-				continue
-			}
-
-			// Text part
-			if t, ok := part["text"].(string); ok && t != "" {
-				content = append(content, map[string]any{
-					"type": "text",
-					"text": t,
-				})
-			}
-		}
-
-		if fr, ok := candidate["finishReason"].(string); ok {
-			stopReason = GeminiFinishReasonToClaude(fr)
-		}
-	}
-
-	if len(content) == 0 {
-		content = append(content, map[string]any{"type": "text", "text": ""})
-	}
-
-	// Usage
-	usage := map[string]any{"input_tokens": 0, "output_tokens": 0}
-	if usageMetadata != nil {
-		if pt, ok := usageMetadata["promptTokenCount"].(float64); ok {
-			usage["input_tokens"] = int(pt)
-		}
-		totalTokens, _ := usageMetadata["totalTokenCount"].(float64)
-		promptTokens, _ := usageMetadata["promptTokenCount"].(float64)
-		outputTokens := totalTokens - promptTokens
-		if outputTokens < 0 {
-			outputTokens = 0
-		}
-		usage["output_tokens"] = int(outputTokens)
-	}
-
-	return map[string]any{
-		"id":            fmt.Sprintf("msg_%s", model),
-		"type":          "message",
-		"role":          "assistant",
-		"content":       content,
-		"model":         model,
-		"stop_reason":   stopReason,
-		"stop_sequence": nil,
-		"usage":         usage,
-	}
-}
-
 // StreamResponseGeminiChat2OpenAI converts a single Gemini SSE chunk to OpenAI stream format.
 // Based on new-api streamResponseGeminiChat2OpenAI.
 func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any, bool) {
@@ -559,7 +629,7 @@ func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any,
 	isStop := false
 
 	choices := make([]map[string]any, 0, len(candidates))
-	for _, c := range candidates {
+	for candidateIdx, c := range candidates {
 		candidate, ok := c.(map[string]any)
 		if !ok {
 			continue
@@ -582,8 +652,8 @@ func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any,
 		parts, _ := content["parts"].([]any)
 
 		var textParts []string
+		var thoughtParts []string
 		var toolCalls []map[string]any
-		isThought := false
 
 		for _, p := range parts {
 			part, ok := p.(map[string]any)
@@ -609,24 +679,24 @@ func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any,
 
 			// Thought
 			if thought, ok := part["thought"].(bool); ok && thought {
-				isThought = true
-				if t, ok := part["text"].(string); ok {
-					textParts = append(textParts, t)
+				if t, ok := part["text"].(string); ok && t != "" {
+					thoughtParts = append(thoughtParts, t)
 				}
 				continue
 			}
 
 			// Text
-			if t, ok := part["text"].(string); ok && t != "\n" {
+			if t, ok := part["text"].(string); ok && t != "\n" && t != "" {
 				textParts = append(textParts, t)
 			}
 		}
 
 		// Build delta
 		delta := map[string]any{}
-		if isThought && len(textParts) > 0 {
-			delta["reasoning_content"] = strings.Join(textParts, "\n")
-		} else if len(textParts) > 0 {
+		if len(thoughtParts) > 0 {
+			delta["reasoning_content"] = strings.Join(thoughtParts, "\n")
+		}
+		if len(textParts) > 0 {
 			delta["content"] = strings.Join(textParts, "\n")
 		}
 		if len(toolCalls) > 0 {
@@ -636,7 +706,7 @@ func StreamResponseGeminiChat2OpenAI(geminiResp map[string]any) (map[string]any,
 		}
 
 		choice := map[string]any{
-			"index": 0,
+			"index": candidateIdx,
 			"delta": delta,
 		}
 		if finishReason != nil {

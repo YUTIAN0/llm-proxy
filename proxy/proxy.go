@@ -13,49 +13,68 @@ import (
 )
 
 var (
-	proxyClient *http.Client
-	proxyMu     sync.RWMutex
-	proxyCfg    config.ProxyConfig
-	skipVerify  bool
+	proxyMu         sync.RWMutex
+	proxyCfg        config.ProxyConfig
+	skipVerify      bool
+	proxyEnabled    bool
+	sharedTransport *http.Transport
 )
 
-// Init sets up the proxy client if enabled
+// Init sets up the shared upstream transport based on proxy config.
 func Init(pcfg config.ProxyConfig) {
 	proxyMu.Lock()
 	defer proxyMu.Unlock()
 
 	proxyCfg = pcfg
-	proxyClient = nil
+	rebuildTransportLocked()
+}
 
-	if !pcfg.Enabled || pcfg.Type != "socks5" || pcfg.Addr == "" {
-		return
+// rebuildTransportLocked rebuilds the shared transport; caller must hold proxyMu.
+func rebuildTransportLocked() {
+	if sharedTransport != nil {
+		sharedTransport.CloseIdleConnections()
 	}
-
-	dialer, err := proxy.SOCKS5("tcp", pcfg.Addr,
-		&proxy.Auth{
-			User:     pcfg.Username,
-			Password: pcfg.Password,
-		},
-		proxy.Direct,
-	)
-	if err != nil {
-		return
+	tr := &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
 	}
-
-	proxyClient = &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if skipVerify {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	proxyEnabled = false
+	if proxyCfg.Enabled && proxyCfg.Type == "socks5" && proxyCfg.Addr != "" {
+		var auth *proxy.Auth
+		if proxyCfg.Username != "" || proxyCfg.Password != "" {
+			auth = &proxy.Auth{
+				User:     proxyCfg.Username,
+				Password: proxyCfg.Password,
+			}
+		}
+		if dialer, err := proxy.SOCKS5("tcp", proxyCfg.Addr, auth, proxy.Direct); err == nil {
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				type contextDialer interface {
+					DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+				}
+				if cd, ok := dialer.(contextDialer); ok {
+					return cd.DialContext(ctx, network, addr)
+				}
 				return dialer.Dial(network, addr)
-			},
-		},
+			}
+			proxyEnabled = true
+		}
 	}
+	sharedTransport = tr
 }
 
 // GetClient returns the proxy client if configured, otherwise nil (use default)
 func GetClient() *http.Client {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
-	return proxyClient
+	if !proxyEnabled || sharedTransport == nil {
+		return nil
+	}
+	return &http.Client{Transport: sharedTransport}
 }
 
 // SetVerifySSL controls whether upstream TLS certificates are verified.
@@ -63,45 +82,34 @@ func GetClient() *http.Client {
 func SetVerifySSL(verify bool) {
 	proxyMu.Lock()
 	defer proxyMu.Unlock()
+	if skipVerify == !verify {
+		return
+	}
 	skipVerify = !verify
+	rebuildTransportLocked()
 }
 
 // GetClientWithTimeout returns an HTTP client with the given timeout.
-// If proxy is configured, it inherits the proxy transport.
-// If verify_ssl is false, TLS certificate verification is skipped.
+// All clients share a single transport (proxy + TLS settings) so connections
+// are pooled and not leaked per request.
 func GetClientWithTimeout(timeout time.Duration) *http.Client {
 	proxyMu.RLock()
-	defer proxyMu.RUnlock()
-
-	var transport *http.Transport
-	if skipVerify {
-		transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	tr := sharedTransport
+	proxyMu.RUnlock()
+	if tr == nil {
+		proxyMu.Lock()
+		if sharedTransport == nil {
+			rebuildTransportLocked()
 		}
+		tr = sharedTransport
+		proxyMu.Unlock()
 	}
-
-	if proxyClient != nil {
-		if transport == nil {
-			transport = &http.Transport{}
-		}
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return proxyClient.Transport.(*http.Transport).DialContext(ctx, network, addr)
-		}
-		c := &http.Client{
-			Transport: transport,
-			Timeout:   timeout,
-		}
-		return c
-	}
-	if transport != nil {
-		return &http.Client{Transport: transport, Timeout: timeout}
-	}
-	return &http.Client{Timeout: timeout}
+	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
 // IsEnabled returns true if proxy is configured and enabled
 func IsEnabled() bool {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
-	return proxyCfg.Enabled && proxyClient != nil
+	return proxyEnabled
 }

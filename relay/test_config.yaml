@@ -28,6 +28,7 @@ channels:
     passthrough: "never"
 
 default_channel: "test-openai"
+require_valid_key: true
 
 model_aliases:
   "claude-haiku-4-5-20251001": "gpt-4o"

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,6 +46,9 @@ func (a *ResponsesToClaudeAdaptor) ConvertRequest(c *gin.Context, info *RelayInf
 
 	info.OriginModel = responsesReq.Model
 	info.UpstreamModel = channel.ResolveModelAlias(responsesReq.Model)
+	if responsesReq.Stream != nil && *responsesReq.Stream {
+		info.IsStream = true
+	}
 
 	claudeReq, err := ResponsesToClaudeRequest(&responsesReq, info.ThinkingLevel)
 	if err != nil {
@@ -55,7 +59,10 @@ func (a *ResponsesToClaudeAdaptor) ConvertRequest(c *gin.Context, info *RelayInf
 }
 
 func (a *ResponsesToClaudeAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
-	url, _ := a.GetRequestURL(info)
+	url, err := a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequest("POST", url, requestBody)
 	if err != nil {
 		return nil, err
@@ -71,6 +78,7 @@ func (a *ResponsesToClaudeAdaptor) DoRequest(c *gin.Context, info *RelayInfo, re
 }
 
 func (a *ResponsesToClaudeAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *RelayInfo) (any, error) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -125,16 +133,20 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	var usageText strings.Builder
 	sentCreated := false
 	sentOutputItemAdded := false
-	sentStop := false
-	sawToolCall := false
+	messageOutputIndex := -1
+	nextOutputIndex := 0
 	var model string
+	var lastStreamErr error
 	createdAt := int(time.Now().Unix())
 
-	// Tool call tracking
+	// Tool call tracking (ordered for deterministic output)
 	toolCallIndexByID := make(map[string]int)
 	toolCallNameByID := make(map[string]string)
 	toolCallArgsByID := make(map[string]string)
 	toolCallItemIDByID := make(map[string]string)
+	toolCallOutputIndexByID := make(map[string]int)
+	toolCallBlockToID := make(map[int]string)
+	toolCallOrder := make([]string, 0)
 
 	sendEvent := func(eventType string, data map[string]any) bool {
 		if data == nil {
@@ -181,99 +193,86 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 			return false
 		}
 		sentOutputItemAdded = true
+		messageOutputIndex = nextOutputIndex
+		nextOutputIndex++
 		return sendEvent("response.output_item.added", map[string]any{
-			"output_index": 0,
+			"output_index": messageOutputIndex,
 			"item": map[string]any{
-				"type":   "message",
-				"id":     outputItemID,
-				"status": "in_progress",
-				"role":   "assistant",
+				"type":    "message",
+				"id":      outputItemID,
+				"status":  "in_progress",
+				"role":    "assistant",
 				"content": []any{},
 			},
 		})
 	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		if !strings.HasPrefix(line, "event: ") && !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-
-	 eventType := ""
-		dataStr := ""
-
-		if strings.HasPrefix(line, "event: ") {
-			eventType = strings.TrimPrefix(line, "event: ")
-		} else if strings.HasPrefix(line, "data: ") {
-			dataStr = strings.TrimPrefix(line, "data: ")
-		}
-
+	var eventType string
+	dataStr := ""
+	processEvent := func() bool {
 		if dataStr == "" {
-			continue
+			eventType = ""
+			return false
 		}
+		rawData := dataStr
+		evType := eventType
+		eventType = ""
+		dataStr = ""
 
 		var event map[string]any
-		if err := json.Unmarshal([]byte(dataStr), &event); err != nil {
-			continue
+		if err := json.Unmarshal([]byte(rawData), &event); err != nil {
+			return false
+		}
+		if evType == "" {
+			evType, _ = event["type"].(string)
 		}
 
-		// Extract model from message_start
-		if eventType == "message_start" {
+		switch evType {
+		case "message_start":
 			if msgRaw, ok := event["message"].(map[string]any); ok {
 				if m, ok := msgRaw["model"].(string); ok && m != "" {
 					model = m
 					info.UpstreamModel = m
 				}
+				if usageRaw, ok := msgRaw["usage"].(map[string]any); ok {
+					if pt, ok := usageRaw["input_tokens"].(float64); ok {
+						info.InputTokens = int(pt)
+					}
+					if ct, ok := usageRaw["output_tokens"].(float64); ok {
+						info.OutputTokens = int(ct)
+					}
+				}
 			}
 			sendResponseCreated()
-			continue
-		}
 
-		// content_block_start
-		if eventType == "content_block_start" {
+		case "content_block_start":
 			if !sendResponseCreated() {
-				return nil
+				return true
 			}
-
 			blockIndex, _ := event["index"].(float64)
 			contentBlock, _ := event["content_block"].(map[string]any)
 			blockType, _ := contentBlock["type"].(string)
 
-			if blockType == "text" {
+			switch blockType {
+			case "text":
 				if !sendOutputItemAdded() {
-					return nil
+					return true
 				}
-			} else if blockType == "tool_use" {
-				sawToolCall = true
+			case "tool_use":
 				toolID, _ := contentBlock["id"].(string)
 				toolName, _ := contentBlock["name"].(string)
 				if toolID != "" {
 					itemID := fmt.Sprintf("fc_%s_%d", toolID, time.Now().UnixNano())
 					toolCallItemIDByID[toolID] = itemID
 					toolCallIndexByID[toolID] = int(blockIndex)
+					toolCallBlockToID[int(blockIndex)] = toolID
 					toolCallNameByID[toolID] = toolName
+					toolCallOrder = append(toolCallOrder, toolID)
+					toolCallOutputIndexByID[toolID] = nextOutputIndex
+					nextOutputIndex++
 
-					if !sentOutputItemAdded {
-						sendOutputItemAdded()
-						sendEvent("response.output_item.done", map[string]any{
-							"output_index": 0,
-							"item": map[string]any{
-								"type":   "message",
-								"id":     outputItemID,
-								"status": "completed",
-								"role":   "assistant",
-								"content": []any{
-									map[string]any{
-										"type": "output_text",
-										"text": outputText.String(),
-									},
-								},
-							},
-						})
-					}
 					sendEvent("response.output_item.added", map[string]any{
-						"output_index": len(toolCallIndexByID),
+						"output_index": toolCallOutputIndexByID[toolID],
 						"item": map[string]any{
 							"type":      "function_call",
 							"id":        itemID,
@@ -285,35 +284,33 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 					})
 				}
 			}
-			continue
-		}
 
-		// content_block_delta
-		if eventType == "content_block_delta" {
+		case "content_block_delta":
 			delta, _ := event["delta"].(map[string]any)
 			if delta == nil {
-				continue
+				return false
 			}
 			deltaType, _ := delta["type"].(string)
 
-			if deltaType == "text_delta" {
+			switch deltaType {
+			case "text_delta":
 				text, _ := delta["text"].(string)
 				if text != "" {
 					if !sendOutputItemAdded() {
-						return nil
+						return true
 					}
 					outputText.WriteString(text)
 					usageText.WriteString(text)
 					sendEvent("response.output_text.delta", map[string]any{
-						"output_index":  0,
+						"output_index":  messageOutputIndex,
 						"content_index": 0,
 						"item_id":       outputItemID,
 						"delta":         text,
 					})
 				}
-			} else if deltaType == "thinking_delta" {
+			case "thinking_delta":
 				if !sendResponseCreated() {
-					return nil
+					return true
 				}
 				thinking, _ := delta["thinking"].(string)
 				if thinking != "" {
@@ -322,58 +319,25 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 						"delta": thinking,
 					})
 				}
-			} else if deltaType == "input_json_delta" {
-				// Find the tool call index
+			case "input_json_delta":
 				blockIndex, _ := event["index"].(float64)
-				for cid, storedIdx := range toolCallIndexByID {
-					if storedIdx == int(blockIndex) {
-						partialJSON, _ := delta["partial_json"].(string)
-						if partialJSON != "" {
-							toolCallArgsByID[cid] += partialJSON
-						}
-						itemID := toolCallItemIDByID[cid]
+				cid := toolCallBlockToID[int(blockIndex)]
+				if cid != "" {
+					partialJSON, _ := delta["partial_json"].(string)
+					if partialJSON != "" {
+						toolCallArgsByID[cid] += partialJSON
 						sendEvent("response.function_call_arguments.delta", map[string]any{
-							"output_index":  len(toolCallIndexByID),
+							"output_index":  toolCallOutputIndexByID[cid],
 							"content_index": 0,
-							"item_id":       itemID,
+							"item_id":       toolCallItemIDByID[cid],
 							"delta":         partialJSON,
 						})
-						break
 					}
 				}
 			}
-			continue
-		}
 
-		// content_block_stop
-		if eventType == "content_block_stop" {
-			continue
-		}
-
-		// message_delta - contains stop_reason and usage
-		if eventType == "message_delta" {
-			delta, _ := event["delta"].(map[string]any)
-			if delta != nil {
-				if stopReason, ok := delta["stop_reason"].(string); ok {
-					_ = stopReason
-				}
-			}
+		case "message_delta":
 			if usageRaw, ok := event["usage"].(map[string]any); ok {
-				if pt, ok := usageRaw["output_tokens"].(float64); ok {
-					info.OutputTokens = int(pt)
-				}
-			}
-			continue
-		}
-
-		// message_stop - end of stream
-		if eventType == "message_stop" {
-			break
-		}
-
-		// Extract usage from full message (if present)
-		if msgRaw, ok := event["message"].(map[string]any); ok {
-			if usageRaw, ok := msgRaw["usage"].(map[string]any); ok {
 				if pt, ok := usageRaw["input_tokens"].(float64); ok {
 					info.InputTokens = int(pt)
 				}
@@ -381,13 +345,57 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 					info.OutputTokens = int(ct)
 				}
 			}
+
+		case "message_stop":
+			return true
+
+		case "error":
+			if errObj, ok := event["error"].(map[string]any); ok {
+				msg, _ := errObj["message"].(string)
+				if msg == "" {
+					msg = fmt.Sprintf("%v", errObj)
+				}
+				lastStreamErr = fmt.Errorf("upstream claude stream error: %s", msg)
+			}
+			return true
 		}
+		return false
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if processEvent() {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			chunk := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+			if dataStr != "" {
+				dataStr += "\n" + chunk
+			} else {
+				dataStr = chunk
+			}
+		}
+	}
+	_ = processEvent()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+
+	if lastStreamErr != nil {
+		return lastStreamErr
 	}
 
 	// Send output_text.done for the text content
-	if !sawToolCall && sentOutputItemAdded {
+	if sentOutputItemAdded {
 		sendEvent("response.output_text.done", map[string]any{
-			"output_index":  0,
+			"output_index":  messageOutputIndex,
 			"content_index": 0,
 			"item_id":       outputItemID,
 			"text":          outputText.String(),
@@ -395,11 +403,12 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	}
 
 	// Close tool call items
-	for callID, itemID := range toolCallItemIDByID {
+	for _, callID := range toolCallOrder {
+		itemID := toolCallItemIDByID[callID]
 		name := toolCallNameByID[callID]
 		args := toolCallArgsByID[callID]
 		sendEvent("response.output_item.done", map[string]any{
-			"output_index": toolCallIndexByID[callID] + 1,
+			"output_index": toolCallOutputIndexByID[callID],
 			"item": map[string]any{
 				"type":      "function_call",
 				"id":        itemID,
@@ -411,25 +420,23 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 		})
 	}
 
-	// Send output_item.done for text message if not yet sent
-	if !sawToolCall && !sentStop {
-		if sentOutputItemAdded {
-			sendEvent("response.output_item.done", map[string]any{
-				"output_index": 0,
-				"item": map[string]any{
-					"type":   "message",
-					"id":     outputItemID,
-					"status": "completed",
-					"role":   "assistant",
-					"content": []any{
-						map[string]any{
-							"type": "output_text",
-							"text": outputText.String(),
-						},
+	// Send output_item.done for the text message if it was opened
+	if sentOutputItemAdded {
+		sendEvent("response.output_item.done", map[string]any{
+			"output_index": messageOutputIndex,
+			"item": map[string]any{
+				"type":   "message",
+				"id":     outputItemID,
+				"status": "completed",
+				"role":   "assistant",
+				"content": []any{
+					map[string]any{
+						"type": "output_text",
+						"text": outputText.String(),
 					},
 				},
-			})
-		}
+			},
+		})
 	}
 
 	// Fallback: send response.created if we never sent it
@@ -443,6 +450,54 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	}
 	if info.OutputTokens == 0 && usageText.Len() > 0 {
 		info.OutputTokens = len(usageText.String()) / 4
+	}
+
+	// Build the completed output in output_index order.
+	var indexedItems []struct {
+		index int
+		item  map[string]any
+	}
+	if sentOutputItemAdded {
+		indexedItems = append(indexedItems, struct {
+			index int
+			item  map[string]any
+		}{
+			index: messageOutputIndex,
+			item: map[string]any{
+				"type":   "message",
+				"id":     outputItemID,
+				"status": "completed",
+				"role":   "assistant",
+				"content": []any{
+					map[string]any{
+						"type": "output_text",
+						"text": outputText.String(),
+					},
+				},
+			},
+		})
+	}
+	for _, callID := range toolCallOrder {
+		indexedItems = append(indexedItems, struct {
+			index int
+			item  map[string]any
+		}{
+			index: toolCallOutputIndexByID[callID],
+			item: map[string]any{
+				"type":      "function_call",
+				"id":        toolCallItemIDByID[callID],
+				"call_id":   callID,
+				"name":      toolCallNameByID[callID],
+				"arguments": toolCallArgsByID[callID],
+			},
+		})
+	}
+	sort.SliceStable(indexedItems, func(i, j int) bool {
+		return indexedItems[i].index < indexedItems[j].index
+	})
+	completedOutput := make([]any, 0, len(indexedItems))
+	for _, entry := range indexedItems {
+		completedOutput = append(completedOutput, entry.item)
 	}
 
 	// Send response.completed
@@ -459,35 +514,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 				}
 				return info.OriginModel
 			}(),
-			"output": func() []any {
-				if sawToolCall {
-					var items []any
-					for callID, itemID := range toolCallItemIDByID {
-						items = append(items, map[string]any{
-							"type":      "function_call",
-							"id":        itemID,
-							"call_id":   callID,
-							"name":      toolCallNameByID[callID],
-							"arguments": toolCallArgsByID[callID],
-						})
-					}
-					return items
-				}
-				return []any{
-					map[string]any{
-						"type":   "message",
-						"id":     outputItemID,
-						"status": "completed",
-						"role":   "assistant",
-						"content": []any{
-							map[string]any{
-								"type": "output_text",
-								"text": outputText.String(),
-							},
-						},
-					},
-				}
-			}(),
+			"output": completedOutput,
 			"usage": map[string]any{
 				"input_tokens":  info.InputTokens,
 				"output_tokens": info.OutputTokens,
@@ -551,24 +578,41 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 		for _, item := range inputItems {
 			itemType, _ := item["type"].(string)
 
-			// function_call_output → tool_result
+			// function_call_output → tool_result (merge consecutive results into one user message)
 			if itemType == "function_call_output" {
 				callID, _ := item["call_id"].(string)
-				output, _ := item["output"].(string)
-				messages = append(messages, map[string]any{
-					"role": "user",
-					"content": []map[string]any{
-						{
-							"type":      "tool_result",
-							"tool_use_id": callID,
-							"content":   output,
-						},
-					},
-				})
+				var output string
+				if s, ok := item["output"].(string); ok {
+					output = s
+				} else if item["output"] != nil {
+					if b, err := json.Marshal(item["output"]); err == nil {
+						output = string(b)
+					}
+				}
+				toolResultBlock := map[string]any{
+					"type":        "tool_result",
+					"tool_use_id": callID,
+					"content":     output,
+				}
+				merged := false
+				if n := len(messages); n > 0 && messages[n-1]["role"] == "user" {
+					if blocks, ok := messages[n-1]["content"].([]map[string]any); ok && len(blocks) > 0 {
+						if bt, _ := blocks[0]["type"].(string); bt == "tool_result" {
+							messages[n-1]["content"] = append(blocks, toolResultBlock)
+							merged = true
+						}
+					}
+				}
+				if !merged {
+					messages = append(messages, map[string]any{
+						"role":    "user",
+						"content": []map[string]any{toolResultBlock},
+					})
+				}
 				continue
 			}
 
-			// function_call → assistant message with tool_use
+			// function_call → assistant message with tool_use (merge consecutive calls into one assistant message)
 			if itemType == "function_call" {
 				callID, _ := item["call_id"].(string)
 				name, _ := item["name"].(string)
@@ -583,30 +627,52 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 				if args == "" || args == "{}" {
 					args = "{}"
 				}
-				messages = append(messages, map[string]any{
-					"role": "assistant",
-					"content": []map[string]any{
-						{
-							"type":  "tool_use",
-							"id":    callID,
-							"name":  name,
-							"input": json.RawMessage(args),
-						},
-					},
-				})
+				var inputObj any
+				if err := json.Unmarshal([]byte(args), &inputObj); err != nil {
+					inputObj = map[string]any{}
+				}
+				toolUseBlock := map[string]any{
+					"type":  "tool_use",
+					"id":    callID,
+					"name":  name,
+					"input": inputObj,
+				}
+				merged := false
+				if n := len(messages); n > 0 && messages[n-1]["role"] == "assistant" {
+					if blocks, ok := messages[n-1]["content"].([]map[string]any); ok && len(blocks) > 0 {
+						if bt, _ := blocks[0]["type"].(string); bt == "tool_use" {
+							messages[n-1]["content"] = append(blocks, toolUseBlock)
+							merged = true
+						}
+					}
+				}
+				if !merged {
+					messages = append(messages, map[string]any{
+						"role":    "assistant",
+						"content": []map[string]any{toolUseBlock},
+					})
+				}
 				continue
 			}
 
-			// Regular message with role
+			// Regular message with role; skip non-message response items such as
+			// "reasoning" or "item_reference" rather than turning them into empty turns.
+			if itemType != "" && itemType != "message" {
+				continue
+			}
 			role, _ := item["role"].(string)
 			if role == "" {
 				role = "user"
 			}
 			// Map Responses API roles to Claude roles
 			if role == "system" || role == "developer" {
-				claudeSystem, _ := claudeReq["system"].(string)
-				if claudeSystem == "" {
-					claudeReq["system"] = extractTextFromContent(item["content"])
+				sysText := extractTextFromContent(item["content"])
+				if sysText != "" {
+					if existing, _ := claudeReq["system"].(string); existing != "" {
+						claudeReq["system"] = existing + "\n\n" + sysText
+					} else {
+						claudeReq["system"] = sysText
+					}
 				}
 				continue
 			}
@@ -629,17 +695,21 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 										"text": t,
 									})
 								}
+							} else if textType == "input_image" || textType == "image_url" {
+								if img := responsesImageToClaudeBlock(m); img != nil {
+									parts = append(parts, img)
+								}
 							}
 						}
 					}
 					if len(parts) > 0 {
-						if len(parts) == 1 {
+						if len(parts) == 1 && parts[0]["type"] == "text" {
 							content = parts[0]["text"]
 						} else {
 							content = parts
 						}
 					} else {
-						content = fmt.Sprintf("%v", c)
+						content = ""
 					}
 				default:
 					content = fmt.Sprintf("%v", c)
@@ -678,11 +748,27 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 				if toolType == "function" {
 					name, _ := tool["name"].(string)
 					desc, _ := tool["description"].(string)
+					params := tool["parameters"]
+					// Also accept Chat-Completions-shaped nested function definitions.
+					if fn, ok := tool["function"].(map[string]any); ok {
+						if name == "" {
+							name, _ = fn["name"].(string)
+						}
+						if desc == "" {
+							desc, _ = fn["description"].(string)
+						}
+						if params == nil {
+							params = fn["parameters"]
+						}
+					}
+					if params == nil {
+						params = map[string]any{"type": "object", "properties": map[string]any{}}
+					}
 					t := map[string]any{
-						"type":        "function",
-						"name":        name,
-						"description": desc,
-						"input_schema": tool["parameters"],
+						"type":         "function",
+						"name":         name,
+						"description":  desc,
+						"input_schema": params,
 					}
 					claudeTools = append(claudeTools, t)
 				}
@@ -707,17 +793,20 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 			case map[string]any:
 				t, _ := v["type"].(string)
 				if t == "function" {
-					// OpenAI: {"type": "function", "function": {"name": "..."}}
-					// Claude: {"type": "tool", "name": "..."}
-					functionObj, _ := v["function"].(map[string]any)
-					if functionObj != nil {
-						if name, ok := functionObj["name"].(string); ok && name != "" {
-							claudeReq["tool_choice"] = map[string]any{
-								"type": "tool",
-								"name": name,
-							}
-						} else {
-							claudeReq["tool_choice"] = v
+					// OpenAI/Responses: {"type":"function","name":"..."} or
+					// {"type":"function","function":{"name":"..."}}
+					// Claude: {"type":"tool","name":"..."}
+					name := ""
+					if functionObj, ok := v["function"].(map[string]any); ok {
+						name, _ = functionObj["name"].(string)
+					}
+					if name == "" {
+						name, _ = v["name"].(string)
+					}
+					if name != "" {
+						claudeReq["tool_choice"] = map[string]any{
+							"type": "tool",
+							"name": name,
 						}
 					} else {
 						claudeReq["tool_choice"] = v
@@ -732,7 +821,8 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 	}
 
 	// max_output_tokens → max_tokens
-	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+	explicitMaxTokens := req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0
+	if explicitMaxTokens {
 		claudeReq["max_tokens"] = *req.MaxOutputTokens
 	} else {
 		claudeReq["max_tokens"] = 4096
@@ -761,7 +851,25 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 		thinkingLevelUsed = thinkingLevel
 	}
 	if thinkingLevelUsed != "" {
-		claudeReq["thinking"] = reasoningToThinking(thinkingLevelUsed)
+		thinking := reasoningToThinking(thinkingLevelUsed)
+		if tt, _ := thinking["type"].(string); tt == "enabled" {
+			maxTokens, _ := claudeReq["max_tokens"].(int)
+			if budget, ok := thinking["budget_tokens"].(int); ok {
+				if maxTokens <= budget {
+					if !explicitMaxTokens {
+						// Ensure Claude's max_tokens > budget_tokens requirement.
+						claudeReq["max_tokens"] = budget + 1024
+					} else {
+						thinking["budget_tokens"] = maxTokens - 1024
+					}
+				}
+				if b, _ := thinking["budget_tokens"].(int); b < 1024 {
+					// max_tokens too small for extended thinking; disable it
+					thinking = map[string]any{"type": "disabled"}
+				}
+			}
+		}
+		claudeReq["thinking"] = thinking
 	}
 
 	return claudeReq, nil
@@ -791,131 +899,4 @@ func reasoningToThinking(effort string) map[string]any {
 	default:
 		return map[string]any{"type": "disabled"}
 	}
-}
-
-// ClaudeToResponsesResponse converts a Claude responses to OpenAI Responses format.
-func ClaudeToResponsesResponse(claudeResp map[string]any, model string) (*dto.OpenAIResponsesResponse, error) {
-	resp := &dto.OpenAIResponsesResponse{
-		ID:        fmt.Sprintf("resp_%d", time.Now().UnixNano()),
-		Object:    "response",
-		CreatedAt: int(time.Now().Unix()),
-		Status:    "completed",
-		Model:     model,
-	}
-
-	if id, ok := claudeResp["id"].(string); ok {
-		resp.ID = id
-	}
-	if m, ok := claudeResp["model"].(string); ok && m != "" {
-		resp.Model = m
-	}
-
-	// Extract content
-	if contentBlocks, ok := claudeResp["content"].([]any); ok && len(contentBlocks) > 0 {
-		var outputItems []dto.ResponsesOutput
-		hasToolUse := false
-		var textParts []dto.ResponsesOutputContent
-
-		for _, block := range contentBlocks {
-			blockMap, ok := block.(map[string]any)
-			if !ok {
-				continue
-			}
-			blockType, _ := blockMap["type"].(string)
-
-			switch blockType {
-			case "text":
-				text, _ := blockMap["text"].(string)
-				if text != "" {
-					textParts = append(textParts, dto.ResponsesOutputContent{
-						Type: "output_text",
-						Text: text,
-					})
-				}
-			case "tool_use":
-				hasToolUse = true
-				callID, _ := blockMap["id"].(string)
-				name, _ := blockMap["name"].(string)
-				input, _ := blockMap["input"].(map[string]any)
-				var argsRaw json.RawMessage
-				if input != nil {
-					b, err := json.Marshal(input)
-					if err == nil {
-						argsRaw = b
-					}
-				}
-				outputItems = append(outputItems, dto.ResponsesOutput{
-					Type:      "function_call",
-					ID:        fmt.Sprintf("fc_%d", time.Now().UnixNano()),
-					CallID:    callID,
-					Name:      name,
-					Arguments: argsRaw,
-				})
-			case "thinking":
-				// Skip thinking blocks - not exposed in Responses API
-				continue
-			}
-
-			// If we have tool_use blocks, we need to insert the text message before them
-			if hasToolUse && len(textParts) > 0 {
-				outputItems = append([]dto.ResponsesOutput{{
-					Type:    "message",
-					ID:      fmt.Sprintf("msg_%d", time.Now().UnixNano()),
-					Status:  "completed",
-					Role:    "assistant",
-					Content: textParts,
-				}}, outputItems...)
-				textParts = nil
-			}
-		}
-		// Append remaining text parts as a message output
-		if len(textParts) > 0 {
-			outputItems = append(outputItems, dto.ResponsesOutput{
-				Type:    "message",
-				ID:      fmt.Sprintf("msg_%d", time.Now().UnixNano()),
-				Status:  "completed",
-				Role:    "assistant",
-				Content: textParts,
-			})
-		}
-
-		resp.Output = outputItems
-	}
-
-	// Usage
-	if usageRaw, ok := claudeResp["usage"].(map[string]any); ok {
-		inputTokens, _ := usageRaw["input_tokens"].(float64)
-		outputTokens, _ := usageRaw["output_tokens"].(float64)
-		totalTokens := int(inputTokens) + int(outputTokens)
-		resp.Usage = &dto.ResponsesUsage{
-			InputTokens:  int(inputTokens),
-			OutputTokens: int(outputTokens),
-			TotalTokens:  totalTokens,
-		}
-	}
-
-	return resp, nil
-}
-
-// extractTextFromContent extracts text from a response item content.
-func extractTextFromContent(content any) string {
-	switch c := content.(type) {
-	case string:
-		return c
-	case []any:
-		var texts []string
-		for _, p := range c {
-			if m, ok := p.(map[string]any); ok {
-				if t, ok := m["text"].(string); ok && t != "" {
-					texts = append(texts, t)
-				}
-			}
-		}
-		return strings.Join(texts, "\n")
-	default:
-		if content != nil {
-			return fmt.Sprintf("%v", content)
-		}
-	}
-	return ""
 }

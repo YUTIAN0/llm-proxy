@@ -10,9 +10,9 @@ import (
 func TestResponsesRequestToChatRequest_SimpleString(t *testing.T) {
 	input := json.RawMessage(`"Hello, world!"`)
 	req := &dto.OpenAIResponsesRequest{
-		Model:   "gpt-4",
-		Input:   input,
-		Stream:  boolPtr(false),
+		Model:  "gpt-4",
+		Input:  input,
+		Stream: boolPtr(false),
 	}
 
 	chatReq, err := ResponsesRequestToChatRequest(req, "")
@@ -342,4 +342,62 @@ func TestResponsesRequestToChatRequest_RoleMapping(t *testing.T) {
 
 func boolPtr(b bool) *bool {
 	return &b
+}
+func TestResponsesRequestToChatRequest_SkipsUnknownItemsAndNestedTools(t *testing.T) {
+	req := &dto.OpenAIResponsesRequest{
+		Model:        "gpt-4",
+		Instructions: json.RawMessage(`"sys"`),
+		Input: json.RawMessage(`[
+			{"type":"reasoning","id":"rs_1","summary":[]},
+			{"type":"message","role":"user","content":"hi"},
+			{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"q\":\"x\"}"},
+			{"type":"function_call_output","call_id":"c1","output":"done"}
+		]`),
+		Tools: json.RawMessage(`[{"type":"function","function":{"name":"lookup","description":"d"}}]`),
+	}
+	chatReq, err := ResponsesRequestToChatRequest(req, "")
+	if err != nil {
+		t.Fatalf("ResponsesRequestToChatRequest error: %v", err)
+	}
+	if len(chatReq.Messages) != 4 {
+		t.Fatalf("expected 4 messages (system,user,assistant tool call,tool), got %d: %v", len(chatReq.Messages), chatReq.Messages)
+	}
+	if chatReq.Messages[0].Role != "system" || chatReq.Messages[1].Role != "user" ||
+		chatReq.Messages[2].Role != "assistant" || len(chatReq.Messages[2].ToolCalls) != 1 ||
+		chatReq.Messages[3].Role != "tool" || chatReq.Messages[3].ToolCallID != "c1" {
+		t.Errorf("unexpected converted messages: %+v", chatReq.Messages)
+	}
+	if len(chatReq.Tools) != 1 || chatReq.Tools[0].Function == nil || chatReq.Tools[0].Function.Name != "lookup" {
+		t.Fatalf("expected nested function tool lookup, got %+v", chatReq.Tools)
+	}
+	params, ok := chatReq.Tools[0].Function.Parameters.(map[string]any)
+	if !ok || params["type"] != "object" {
+		t.Errorf("expected default object parameters, got %v", chatReq.Tools[0].Function.Parameters)
+	}
+}
+
+func TestChatRequestToResponsesRequest_DefaultToolParameters(t *testing.T) {
+	req := &dto.OpenAIChatRequest{
+		Model:    "gpt-4",
+		Messages: []dto.OpenAIMessage{{Role: "user", Content: "hi"}},
+		Tools: []dto.OpenAITool{{
+			Type:     "function",
+			Function: &dto.FunctionRequest{Name: "lookup", Description: "d"},
+		}},
+	}
+	respReq, err := ChatRequestToResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("ChatRequestToResponsesRequest error: %v", err)
+	}
+	var tools []map[string]any
+	if err := json.Unmarshal(respReq.Tools, &tools); err != nil {
+		t.Fatalf("failed to unmarshal tools: %v", err)
+	}
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(tools))
+	}
+	params, ok := tools[0]["parameters"].(map[string]any)
+	if !ok || params["type"] != "object" {
+		t.Errorf("expected default object parameters, got %v", tools[0]["parameters"])
+	}
 }

@@ -212,9 +212,9 @@ func TestResponsesToClaudeRequest_ThinkingNone(t *testing.T) {
 
 func TestReasoningToThinking(t *testing.T) {
 	tests := []struct {
-		effort   string
-		typ      string
-		budget   int
+		effort string
+		typ    string
+		budget int
 	}{
 		{"low", "enabled", 1024},
 		{"medium", "enabled", 5120},
@@ -430,5 +430,31 @@ func TestExtractTextFromContent(t *testing.T) {
 	// Nil
 	if got := extractTextFromContent(nil); got != "" {
 		t.Errorf("expected empty string for nil, got '%s'", got)
+	}
+}
+func TestResponsesToClaudeRequest_SkipsUnknownAndNestedTools(t *testing.T) {
+	req := &dto.OpenAIResponsesRequest{
+		Model: "claude-4",
+		Input: json.RawMessage(`[
+			{"type":"reasoning","id":"rs_1","summary":[]},
+			{"type":"message","role":"user","content":"hi"}
+		]`),
+		Tools: json.RawMessage(`[{"type":"function","function":{"name":"lookup","description":"d"}}]`),
+	}
+	got, err := ResponsesToClaudeRequest(req, "")
+	if err != nil {
+		t.Fatalf("ResponsesToClaudeRequest error: %v", err)
+	}
+	msgs := got["messages"].([]map[string]any)
+	if len(msgs) != 1 || msgs[0]["role"] != "user" || msgs[0]["content"] != "hi" {
+		t.Fatalf("expected only the user message, got %v", msgs)
+	}
+	tools := got["tools"].([]map[string]any)
+	if len(tools) != 1 || tools[0]["name"] != "lookup" || tools[0]["description"] != "d" {
+		t.Fatalf("expected nested function tool lookup, got %v", tools)
+	}
+	schema, ok := tools[0]["input_schema"].(map[string]any)
+	if !ok || schema["type"] != "object" {
+		t.Errorf("expected default object input_schema, got %v", tools[0]["input_schema"])
 	}
 }

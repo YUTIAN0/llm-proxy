@@ -58,8 +58,20 @@ func RelayHandler(c *gin.Context) {
 		RequestID: requestID,
 		StartTime: startTime,
 	}
+	if globalCfg == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "relay not configured"})
+		return
+	}
 
-	body, _ := io.ReadAll(c.Request.Body)
+	const maxBodyBytes = 64 << 20 // 64 MiB
+	if c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+	}
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large or unreadable"})
+		return
+	}
 
 	// DEBUG: log client request headers
 	debugBody := string(body)
@@ -68,15 +80,16 @@ func RelayHandler(c *gin.Context) {
 	}
 	debugLog("[CLIENT REQUEST] path=%s, method=%s, body=%s", path, c.Request.Method, debugBody)
 	for k, vv := range c.Request.Header {
-		if k == "Authorization" || k == "X-Api-Key" || k == "x-api-key" {
+		switch strings.ToLower(k) {
+		case "authorization", "x-api-key", "x-goog-api-key":
 			debugLog("[CLIENT REQUEST] header %s=[REDACTED]", k)
-		} else {
+		default:
 			debugLog("[CLIENT REQUEST] header %s=%s", k, strings.Join(vv, ", "))
 		}
 	}
 
 	var bodyMap map[string]any
-	if json.Unmarshal(body, &bodyMap) == nil {
+	if json.Unmarshal(body, &bodyMap) == nil && bodyMap != nil {
 		if s, ok := bodyMap["stream"].(bool); ok && s {
 			info.IsStream = true
 		}
@@ -95,7 +108,10 @@ func RelayHandler(c *gin.Context) {
 		clientAPIKey = c.GetHeader("x-api-key")
 	}
 	if clientAPIKey == "" {
-		clientAPIKey = strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+		auth := strings.TrimSpace(c.GetHeader("Authorization"))
+		if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			clientAPIKey = strings.TrimSpace(auth[7:])
+		}
 	}
 	// Gemini API uses x-goog-api-key header
 	if clientAPIKey == "" {
@@ -107,7 +123,7 @@ func RelayHandler(c *gin.Context) {
 	info.ClientAPIKey = clientAPIKey
 
 	var bodyModel string
-	if json.Unmarshal(body, &bodyMap) == nil {
+	if bodyMap != nil {
 		if m, ok := bodyMap["model"].(string); ok {
 			bodyModel = m
 		}
@@ -125,27 +141,69 @@ func RelayHandler(c *gin.Context) {
 		}
 	}
 
-	// Determine initial channel and format
-	ch, akConfig, fmt_ := resolveChannel(path, bodyModel, c, clientAPIKey)
-	if ch == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no channel configured"})
-		return
+	// Strip -thinking / -nothinking suffix before routing and conversion so that
+	// alias resolution, channel selection and upstream requests use the base model.
+	if baseModel, thinkingLevel := parseModelThinkingSuffix(bodyModel); thinkingLevel != "" {
+		info.ThinkingLevel = thinkingLevel
+		bodyModel = baseModel
+		if bodyMap != nil {
+			bodyMap["model"] = baseModel
+			if b, err := json.Marshal(bodyMap); err == nil {
+				body = b
+			}
+		}
 	}
-	info.Format = fmt_
 
-	// Resolve API key config and model-based routing
-	resolvedCh, akCfg, akName := channel.ResolveAPIKey(clientAPIKey, bodyModel)
-	if resolvedCh != nil {
-		ch = resolvedCh
+	// Determine the client format from the path.
+	pathFormat, defaultCh := resolvePathFormat(path)
+	info.Format = pathFormat
+
+	// Explicit routing headers take precedence: X-Channel > X-Target-Format.
+	explicitChannel := false
+	var ch *config.ChannelConfig
+	if name := c.GetHeader("X-Channel"); name != "" {
+		if found := channel.GetByName(name); found != nil {
+			ch = found
+			explicitChannel = true
+		}
 	}
+	if ch == nil {
+		if targetFormat := c.GetHeader("X-Target-Format"); targetFormat != "" {
+			if found := channel.GetByFormat(targetFormat); found != nil {
+				ch = found
+				explicitChannel = true
+			}
+		}
+	}
+	if ch == nil {
+		ch = defaultCh
+	}
+
+	// Resolve API key config and model-based routing.
+	resolvedCh, akCfg, akName := channel.ResolveAPIKey(clientAPIKey, bodyModel)
+	var akConfig *config.APIKeyConfig
 	if akCfg != nil {
 		akConfig = akCfg
+	}
+	if akName != "" {
 		info.ClientAPIKeyName = akName
 	}
+	if !explicitChannel && resolvedCh != nil {
+		ch = resolvedCh
+	}
 
-	// Validate API key - if an API key was provided, it must be recognized
+	// Validate API key - if an API key was provided, it must be recognized.
 	if clientAPIKey != "" && !channel.IsKeyRecognized(clientAPIKey) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
+		return
+	}
+	if globalCfg != nil && globalCfg.RequireValidKey && (clientAPIKey == "" || !channel.IsKeyRecognized(clientAPIKey)) {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "API key required"})
+		return
+	}
+
+	if ch == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "no channel configured"})
 		return
 	}
 
@@ -185,6 +243,17 @@ func RelayHandler(c *gin.Context) {
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		// Reset per-attempt state so a previous failed attempt (e.g. a 404
+		// from passthrough probing) cannot leak into auto-detect decisions or
+		// accounting for the next channel.
+		info.LastUpstreamStatusCode = 0
+		info.InputTokens = 0
+		info.OutputTokens = 0
+		info.PreCountTokens = 0
+		info.FirstTokenTime = time.Time{}
+		info.FirstTokenRecorded = false
+		info.FirstTokenLatency = 0
+
 		if attempt > 0 {
 			logger.Request(info.RequestID).Warn("retry attempt",
 				logger.Fields{"attempt": attempt + 1, "max_attempts": maxAttempts, "channel": retryChannels[attempt].Name})
@@ -208,9 +277,10 @@ func RelayHandler(c *gin.Context) {
 			err = sendAndHandleRequestWithAdaptor(c, path, mode, info, body, retryChannels[attempt], nil, bodyModel, startTime)
 		}
 
-		// Record circuit breaker result
+		// Record circuit breaker result. Upstream 5xx and transport errors
+		// count as failures; 4xx client errors do not trip the breaker.
 		if cb != nil {
-			if err != nil {
+			if err != nil || info.LastUpstreamStatusCode >= 500 {
 				cb.RecordFailure()
 			} else {
 				cb.RecordSuccess()
@@ -221,6 +291,12 @@ func RelayHandler(c *gin.Context) {
 			return
 		}
 
+		// Never retry once a response has been (partially) written to the client.
+		if c.Writer.Written() {
+			lastErr = err
+			break
+		}
+
 		// Check if retry is configured and should continue
 		if !globalCfg.Retry.Enabled || attempt >= maxAttempts-1 {
 			lastErr = err
@@ -229,8 +305,14 @@ func RelayHandler(c *gin.Context) {
 		lastErr = err
 	}
 
-	// All attempts failed
-	c.JSON(http.StatusBadGateway, gin.H{"error": "all channels failed: " + lastErr.Error()})
+	// All attempts failed. If a handler already wrote an error or partial
+	// stream response, do not append a second JSON body on top of it.
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all channels failed")
+	}
+	if !c.Writer.Written() {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "all channels failed: " + lastErr.Error()})
+	}
 }
 
 // handleResponsesAutoDetect tries passthrough first, falls back to protocol conversion.
@@ -238,7 +320,9 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 	// Parse model from body for cache lookup
 	model := bodyModel
 	if model == "" {
-		var m struct{ Model string `json:"model"` }
+		var m struct {
+			Model string `json:"model"`
+		}
 		if json.Unmarshal(body, &m) == nil && m.Model != "" {
 			model = m.Model
 		}
@@ -252,7 +336,7 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 	}
 	if ch.Passthrough == "never" {
 		debugLog("[RESPONSES DETECT] passthrough=never for %s:%s", ch.Name, upstreamModel)
-		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, model, startTime)
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
 	}
 
 	// Check cache
@@ -263,16 +347,20 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 			return doResponsesPassthrough(c, info, body, ch, model)
 		}
 		debugLog("[RESPONSES DETECT] cache hit: convert for %s:%s", ch.Name, upstreamModel)
-		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, model, startTime)
+		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
 	}
 
 	// Unknown: try passthrough first
 	debugLog("[RESPONSES DETECT] trying passthrough for %s:%s", ch.Name, upstreamModel)
 	err := doResponsesPassthrough(c, info, body, ch, model)
 	if err == nil {
-		markResponsesSupport(ch.Name, upstreamModel, true)
-		logger.Request(info.RequestID).Info("model supports native Responses API",
-			logger.Fields{"model": upstreamModel, "channel": ch.Name})
+		// Only a successful response proves native support; auth/rate-limit/5xx
+		// errors were already forwarded to the client and say nothing about it.
+		if info.LastUpstreamStatusCode == http.StatusOK {
+			markResponsesSupport(ch.Name, upstreamModel, true)
+			logger.Request(info.RequestID).Info("model supports native Responses API",
+				logger.Fields{"model": upstreamModel, "channel": ch.Name})
+		}
 		return nil
 	}
 
@@ -286,32 +374,47 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 	markResponsesSupport(ch.Name, upstreamModel, false)
 	logger.Request(info.RequestID).Info("model does not support Responses API, using conversion",
 		logger.Fields{"model": upstreamModel, "channel": ch.Name})
-	if ch.Format == "claude" {
-		return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, &ResponsesToClaudeAdaptor{}, model, startTime)
+	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, responsesConversionAdaptor(ch), model, startTime)
+}
+
+// responsesConversionAdaptor returns a dedicated adaptor for Responses conversion
+// when the upstream channel speaks a non-OpenAI format.
+func responsesConversionAdaptor(ch *config.ChannelConfig) Adaptor {
+	if ch != nil && ch.Format == "claude" {
+		return &ResponsesToClaudeAdaptor{}
 	}
-	return sendAndHandleRequestWithAdaptor(c, path, mode, info, body, ch, nil, model, startTime)
+	return nil
 }
 
 // doResponsesPassthrough sends a Responses request directly to upstream without conversion.
-func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) error {
+func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
 	adaptor := &ResponsesPassthroughAdaptor{}
 	info.APIKey = ch.APIKey
 	info.BaseURL = ch.BaseURL
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses"
+	defer func() {
+		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
 		return err
 	}
 
-	reqJSON, _ := json.Marshal(convertedReq)
+	reqJSON, err := json.Marshal(convertedReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
 	if len(globalCfg.ParamOverride) > 0 {
 		reqBody := make(map[string]any)
 		if json.Unmarshal(reqJSON, &reqBody) == nil {
 			reqBody = ApplyParamOverride(reqBody, globalCfg.ParamOverride)
-			reqJSON, _ = json.Marshal(reqBody)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
 		}
 	}
 
@@ -343,6 +446,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		info.LastUpstreamStatusCode = httpResp.StatusCode
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(bodyBytes), "type": "upstream_error"}})
 		return nil
 	}
@@ -382,6 +486,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		return nil
 	}
 	// Fallback: return raw body
+	channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 	c.Data(httpResp.StatusCode, "application/json", bodyBytes)
 	return nil
 }
@@ -390,7 +495,9 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) error {
 	model := bodyModel
 	if model == "" {
-		var m struct{ Model string `json:"model"` }
+		var m struct {
+			Model string `json:"model"`
+		}
 		if json.Unmarshal(body, &m) == nil && m.Model != "" {
 			model = m.Model
 		}
@@ -444,25 +551,34 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 
 // doCompactPassthrough sends a compact request directly to upstream without conversion.
 // Returns a non-nil error for any HTTP error so the caller can decide whether to fall back.
-func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) error {
+func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
 	adaptor := &ResponsesCompactAdaptor{}
 	info.APIKey = ch.APIKey
 	info.BaseURL = ch.BaseURL
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses_compact"
+	defer func() {
+		logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
 		return err
 	}
 
-	reqJSON, _ := json.Marshal(convertedReq)
+	reqJSON, err := json.Marshal(convertedReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
 	if len(globalCfg.ParamOverride) > 0 {
 		reqBody := make(map[string]any)
 		if json.Unmarshal(reqJSON, &reqBody) == nil {
 			reqBody = ApplyParamOverride(reqBody, globalCfg.ParamOverride)
-			reqJSON, _ = json.Marshal(reqBody)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
 		}
 	}
 
@@ -501,7 +617,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 
 // doCompactConversion converts a compact request to Chat Completions format, sends it upstream,
 // and converts the response back to compact format.
-func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) error {
+func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
 	// Parse compact request
 	var compactReq dto.OpenAIResponsesCompactRequest
 	if err := json.Unmarshal(body, &compactReq); err != nil {
@@ -514,6 +630,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	info.BaseURL = ch.BaseURL
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
+	defer func() {
+		logRelayResponse(info, &ResponsesCompactAdaptor{}, info.LastUpstreamStatusCode, time.Since(info.StartTime), err)
+	}()
 
 	// Convert compact → chat
 	chatReq, err := CompactRequestToChatRequest(&compactReq)
@@ -522,14 +641,20 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 	chatReq.Model = info.UpstreamModel
 
-	reqJSON, _ := json.Marshal(chatReq)
+	reqJSON, err := json.Marshal(chatReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
 
 	// Apply param override
 	if len(globalCfg.ParamOverride) > 0 {
 		reqBody := make(map[string]any)
 		if json.Unmarshal(reqJSON, &reqBody) == nil {
 			reqBody = ApplyParamOverride(reqBody, globalCfg.ParamOverride)
-			reqJSON, _ = json.Marshal(reqBody)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
 		}
 	}
 
@@ -580,6 +705,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(respBody), "type": "upstream_error"}})
 		return nil
 	}
@@ -587,6 +713,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	// Parse chat response
 	var chatResp map[string]any
 	if err := json.Unmarshal(respBody, &chatResp); err != nil {
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 		c.Data(httpResp.StatusCode, "application/json", respBody)
 		return nil
 	}
@@ -608,48 +735,31 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	return nil
 }
 
-func resolveChannel(path string, bodyModel string, c *gin.Context, clientAPIKey string) (*config.ChannelConfig, *config.APIKeyConfig, string) {
-	format := ""
-
-	if strings.HasSuffix(path, "/messages") && !strings.Contains(path, "/v1/chat/") {
-		ch := channel.GetDefault()
-		format = "claude"
-		return ch, nil, format
-	} else if strings.Contains(path, "/models/") && (strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent")) {
-		// Extract model from Gemini path: /v1beta/models/{model}:generateContent
-		if idx := strings.Index(path, "/models/"); idx >= 0 {
-			remaining := path[idx+len("/models/"):]
-			if colonIdx := strings.Index(remaining, ":"); colonIdx >= 0 {
-				_ = remaining[:colonIdx]
-			}
-		}
-		ch := channel.GetDefault()
-		format = "gemini_to_openai"
-		return ch, nil, format
-	} else if strings.HasPrefix(path, "/v1/responses/compact") {
-		ch := channel.GetDefault()
-		format = "responses_compact"
-		return ch, nil, format
-	} else if strings.HasPrefix(path, "/v1/responses") {
-		ch := channel.GetDefault()
-		format = "responses"
-		return ch, nil, format
-	} else {
-		targetFormat := c.GetHeader("X-Target-Format")
-		channelName := c.GetHeader("X-Channel")
-		var ch *config.ChannelConfig
-		if channelName != "" {
-			ch = channel.GetByName(channelName)
-		} else if targetFormat != "" {
-			ch = channel.GetByFormat(targetFormat)
-		} else {
-			ch = channel.GetByAPIKey(clientAPIKey)
-			if ch == nil {
-				ch = channel.GetDefault()
-			}
-		}
-		return ch, nil, format
+// resolvePathFormat derives the client-side conversion format and default channel
+// from the request path.
+func resolvePathFormat(path string) (string, *config.ChannelConfig) {
+	switch {
+	case strings.HasSuffix(path, "/messages") && !strings.Contains(path, "/v1/chat/"):
+		return "claude", channel.GetDefault()
+	case strings.Contains(path, "/models/") && (strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent")):
+		return "gemini_to_openai", channel.GetDefault()
+	case strings.HasPrefix(path, "/v1/responses/compact"):
+		return "responses_compact", channel.GetDefault()
+	case strings.HasPrefix(path, "/v1/responses"):
+		return "responses", channel.GetDefault()
+	default:
+		return "", channel.GetDefault()
 	}
+}
+
+// selectAdaptor picks the conversion adaptor for a request. An explicit
+// adaptor override wins; otherwise non-"openai" channel formats select the
+// named conversion, while "openai" (or empty) keeps the client-derived format.
+func selectAdaptor(clientFormat, channelFormat string, mode int) Adaptor {
+	if channelFormat != "" && channelFormat != "openai" {
+		return GetAdaptorByFormat(channelFormat, mode)
+	}
+	return GetAdaptorByFormat(clientFormat, mode)
 }
 
 func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info *RelayInfo, body []byte, ch *config.ChannelConfig, adaptorOverride Adaptor, bodyModel string, startTime time.Time) error {
@@ -658,19 +768,6 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	info.BaseURL = ch.BaseURL
 	info.ChannelName = ch.Name
 	info.CustomHeaders = ch.Headers
-	if ch.Format != "" {
-		info.Format = ch.Format
-	}
-
-	// Parse thinking/reasoning model suffix
-	baseModel, thinkingLevel := parseModelThinkingSuffix(bodyModel)
-	if thinkingLevel != "" {
-		info.ThinkingLevel = thinkingLevel
-	}
-	// Use the base model for the request
-	if baseModel != bodyModel {
-		bodyModel = baseModel
-	}
 
 	// DEBUG: log routing decisions
 	debugLog("[ROUTING] channel=%s, format=%s, model=%s, is_stream=%v, origin_model=%s, upstream_model=%s, thinking=%s",
@@ -683,7 +780,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 
 	adaptor := adaptorOverride
 	if adaptor == nil {
-		adaptor = GetAdaptorByFormat(info.Format, mode)
+		adaptor = selectAdaptor(info.Format, ch.Format, mode)
 	}
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
@@ -693,18 +790,27 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	}
 
 	// Pre-count input tokens using tiktoken
-	if openaiReq, ok := convertedReq.(*dto.OpenAIChatRequest); ok {
-		info.PreCountTokens = service.CountRequestTokens(openaiReq)
+	switch req := convertedReq.(type) {
+	case *dto.OpenAIChatRequest:
+		info.PreCountTokens = service.CountRequestTokens(req)
+	case map[string]any:
+		info.PreCountTokens = service.CountRequestMapTokens(req)
 	}
 
-	reqJSON, _ := json.Marshal(convertedReq)
+	reqJSON, err := json.Marshal(convertedReq)
+	if err != nil {
+		return fmt.Errorf("failed to marshal upstream request: %w", err)
+	}
 
 	// Apply parameter override
 	if len(globalCfg.ParamOverride) > 0 {
 		reqBody := make(map[string]any)
 		if json.Unmarshal(reqJSON, &reqBody) == nil {
 			reqBody = ApplyParamOverride(reqBody, globalCfg.ParamOverride)
-			reqJSON, _ = json.Marshal(reqBody)
+			reqJSON, err = json.Marshal(reqBody)
+			if err != nil {
+				return fmt.Errorf("failed to marshal overridden request: %w", err)
+			}
 		}
 	}
 
@@ -723,6 +829,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	}
 
 	httpResp := resp.(*http.Response)
+	info.LastUpstreamStatusCode = httpResp.StatusCode
 
 	// Check if this response should trigger a retry
 	if shouldRetry(httpResp) {
@@ -741,58 +848,40 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		errMsg := truncateStr(string(bodyBytes), 500)
 		logger.Request(info.RequestID).Error("upstream error",
 			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": errMsg})
+		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), fmt.Errorf("upstream returned %d", httpResp.StatusCode))
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": errMsg, "type": "upstream_error"}})
 		return nil
 	}
 
-	if info.IsStream && info.Format == "claude" {
-		if streamErr := adaptor.(*ClaudeToOpenAIAdaptor).streamClaudeResponse(c, httpResp, info); streamErr != nil {
-			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
-			return streamErr
+	if info.IsStream {
+		var streamErr error
+		handled := true
+		switch a := adaptor.(type) {
+		case *OpenAIAdaptor:
+			streamErr = a.streamResponse(c, httpResp, info)
+		case *ClaudeToOpenAIAdaptor:
+			streamErr = a.streamClaudeResponse(c, httpResp, info)
+		case *GeminiToOpenAIAdaptor:
+			streamErr = a.streamGeminiResponse(c, httpResp, info)
+		case *OpenAIToGeminiAdaptor:
+			streamErr = a.streamGeminiToOpenAI(c, httpResp, info)
+		case *ResponsesAdaptor:
+			streamErr = a.streamChatToResponses(c, httpResp, info)
+		case *ResponsesToClaudeAdaptor:
+			streamErr = a.streamClaudeToResponses(c, httpResp, info)
+		default:
+			handled = false
 		}
-		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
-		return nil
-	}
-
-	if info.IsStream && (info.Format == "gemini" || info.Format == "gemini_to_openai") {
-		if streamErr := adaptor.(*GeminiToOpenAIAdaptor).streamGeminiResponse(c, httpResp, info); streamErr != nil {
-			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
-			return streamErr
+		if handled {
+			if streamErr != nil {
+				logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
+				return streamErr
+			}
+			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
+			channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+			return nil
 		}
-		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
-		return nil
-	}
-
-	if info.IsStream && info.Format == "openai_to_gemini" {
-		if streamErr := adaptor.(*OpenAIToGeminiAdaptor).streamGeminiToOpenAI(c, httpResp, info); streamErr != nil {
-			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
-			return streamErr
-		}
-		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
-		return nil
-	}
-
-	if info.IsStream && info.Format == "responses" {
-		if streamErr := adaptor.(*ResponsesAdaptor).streamChatToResponses(c, httpResp, info); streamErr != nil {
-			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
-			return streamErr
-		}
-		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
-		return nil
-	}
-
-	if info.IsStream && info.Format == "responses_to_claude" {
-		if streamErr := adaptor.(*ResponsesToClaudeAdaptor).streamClaudeToResponses(c, httpResp, info); streamErr != nil {
-			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), streamErr)
-			return streamErr
-		}
-		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
-		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
-		return nil
 	}
 
 	result, err := adaptor.DoResponse(c, httpResp, info)
@@ -809,6 +898,16 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		}
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
 		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		return nil
+	}
+
+	if raw, ok := result.(json.RawMessage); ok {
+		if info.InputTokens == 0 {
+			info.InputTokens = info.PreCountTokens
+		}
+		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
+		channel.RecordStats(info.ClientAPIKeyName, info.OriginModel, info.InputTokens, info.OutputTokens)
+		c.Data(httpResp.StatusCode, "application/json", raw)
 		return nil
 	}
 
@@ -866,7 +965,7 @@ func parseModelThinkingSuffix(model string) (string, string) {
 }
 
 func shouldRetry(resp *http.Response) bool {
-	if !globalCfg.Retry.Enabled {
+	if globalCfg == nil || !globalCfg.Retry.Enabled {
 		return false
 	}
 

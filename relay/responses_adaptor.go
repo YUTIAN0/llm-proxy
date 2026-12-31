@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,6 +46,9 @@ func (a *ResponsesAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, reque
 
 	info.OriginModel = responsesReq.Model
 	info.UpstreamModel = channel.ResolveModelAlias(responsesReq.Model)
+	if responsesReq.Stream != nil && *responsesReq.Stream {
+		info.IsStream = true
+	}
 
 	// Convert Responses → Chat Completions
 	chatReq, err := ResponsesRequestToChatRequest(&responsesReq, info.ThinkingLevel)
@@ -53,14 +57,14 @@ func (a *ResponsesAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, reque
 	}
 	chatReq.Model = info.UpstreamModel
 
-	// Pre-count input tokens
-	info.PreCountTokens = countChatRequestTokens(chatReq)
-
 	return chatReq, nil
 }
 
 func (a *ResponsesAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
-	url, _ := a.GetRequestURL(info)
+	url, err := a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequest("POST", url, requestBody)
 	if err != nil {
 		return nil, err
@@ -76,6 +80,7 @@ func (a *ResponsesAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBod
 }
 
 func (a *ResponsesAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *RelayInfo) (any, error) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -134,16 +139,20 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	var usageText strings.Builder
 	sentCreated := false
 	sentOutputItemAdded := false
-	sentStop := false
-	sawToolCall := false
+	messageOutputIndex := -1
+	nextOutputIndex := 0
 	var model string
 	createdAt := int(time.Now().Unix())
 
-	// Tool call tracking
+	// Tool call tracking (ordered for deterministic output)
 	toolCallIndexByID := make(map[string]int)
 	toolCallNameByID := make(map[string]string)
 	toolCallArgsByID := make(map[string]string)
+	toolCallArgsSentLen := make(map[string]int)
 	toolCallItemIDByID := make(map[string]string)
+	toolCallOutputIndexByID := make(map[string]int)
+	toolCallOrder := make([]string, 0)
+	toolCallAdded := make(map[string]bool)
 
 	sendEvent := func(eventType string, data map[string]any) bool {
 		if data == nil {
@@ -190,13 +199,15 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 			return false
 		}
 		sentOutputItemAdded = true
+		messageOutputIndex = nextOutputIndex
+		nextOutputIndex++
 		return sendEvent("response.output_item.added", map[string]any{
-			"output_index": 0,
+			"output_index": messageOutputIndex,
 			"item": map[string]any{
-				"type":   "message",
-				"id":     outputItemID,
-				"status": "in_progress",
-				"role":   "assistant",
+				"type":    "message",
+				"id":      outputItemID,
+				"status":  "in_progress",
+				"role":    "assistant",
 				"content": []any{},
 			},
 		})
@@ -204,10 +215,10 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
 		}
@@ -221,6 +232,16 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 		if m, ok := chunk["model"].(string); ok && m != "" {
 			model = m
 			info.UpstreamModel = m
+		}
+
+		// Extract usage from chunk if available (including usage-only chunks)
+		if usageRaw, ok := chunk["usage"].(map[string]any); ok {
+			if pt, ok := usageRaw["prompt_tokens"].(float64); ok {
+				info.InputTokens = int(pt)
+			}
+			if ct, ok := usageRaw["completion_tokens"].(float64); ok {
+				info.OutputTokens = int(ct)
+			}
 		}
 
 		// Process choices
@@ -245,7 +266,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 				outputText.WriteString(content)
 				usageText.WriteString(content)
 				sendEvent("response.output_text.delta", map[string]any{
-					"output_index":  0,
+					"output_index":  messageOutputIndex,
 					"content_index": 0,
 					"item_id":       outputItemID,
 					"delta":         content,
@@ -287,8 +308,11 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 					if callID != "" {
 						if _, exists := toolCallIndexByID[callID]; !exists {
 							toolCallIndexByID[callID] = int(idx)
+							toolCallOrder = append(toolCallOrder, callID)
 							itemID := fmt.Sprintf("fc_%s_%d", callID, time.Now().UnixNano())
 							toolCallItemIDByID[callID] = itemID
+							toolCallOutputIndexByID[callID] = nextOutputIndex
+							nextOutputIndex++
 						}
 					}
 
@@ -307,37 +331,12 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 						}
 						itemID := toolCallItemIDByID[callID]
 						name := toolCallNameByID[callID]
-						argsDelta := ""
-						if fn != nil {
-							if a, ok := fn["arguments"].(string); ok {
-								argsDelta = a
-							}
-						}
-						// Send output_item.added for new tool calls
-						if name != "" && !sawToolCall {
-							sawToolCall = true
-							if !sentOutputItemAdded {
-								// Send the text message output item first, then close it
-								sendOutputItemAdded()
-								// Send output_item.done for the text message
-								sendEvent("response.output_item.done", map[string]any{
-									"output_index": 0,
-									"item": map[string]any{
-										"type":   "message",
-										"id":     outputItemID,
-										"status": "completed",
-										"role":   "assistant",
-										"content": []any{
-											map[string]any{
-												"type": "output_text",
-												"text": outputText.String(),
-											},
-										},
-									},
-								})
-							}
+						outputIndex := toolCallOutputIndexByID[callID]
+						// Send output_item.added for each new tool call
+						if name != "" && !toolCallAdded[callID] {
+							toolCallAdded[callID] = true
 							sendEvent("response.output_item.added", map[string]any{
-								"output_index": len(toolCallIndexByID),
+								"output_index": outputIndex,
 								"item": map[string]any{
 									"type":      "function_call",
 									"id":        itemID,
@@ -348,13 +347,18 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 								},
 							})
 						}
-						if argsDelta != "" {
-							sendEvent("response.function_call_arguments.delta", map[string]any{
-								"output_index":  len(toolCallIndexByID),
-								"content_index": 0,
-								"item_id":       itemID,
-								"delta":         argsDelta,
-							})
+						if toolCallAdded[callID] {
+							sentLen := toolCallArgsSentLen[callID]
+							if len(toolCallArgsByID[callID]) > sentLen {
+								deltaArgs := toolCallArgsByID[callID][sentLen:]
+								toolCallArgsSentLen[callID] = len(toolCallArgsByID[callID])
+								sendEvent("response.function_call_arguments.delta", map[string]any{
+									"output_index":  outputIndex,
+									"content_index": 0,
+									"item_id":       itemID,
+									"delta":         deltaArgs,
+								})
+							}
 						}
 					}
 				}
@@ -363,22 +367,17 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 
 		// Handle finish_reason
 		if finishReason != "" {
-			// Extract usage from chunk if available
-			if usageRaw, ok := chunk["usage"].(map[string]any); ok {
-				if pt, ok := usageRaw["prompt_tokens"].(float64); ok {
-					info.InputTokens = int(pt)
-				}
-				if ct, ok := usageRaw["completion_tokens"].(float64); ok {
-					info.OutputTokens = int(ct)
-				}
-			}
+			_ = finishReason
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
 	}
 
 	// Send output_text.done for the text content
-	if !sawToolCall && sentOutputItemAdded {
+	if sentOutputItemAdded {
 		sendEvent("response.output_text.done", map[string]any{
-			"output_index":  0,
+			"output_index":  messageOutputIndex,
 			"content_index": 0,
 			"item_id":       outputItemID,
 			"text":          outputText.String(),
@@ -386,11 +385,12 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	}
 
 	// Close tool call items
-	for callID, itemID := range toolCallItemIDByID {
+	for _, callID := range toolCallOrder {
+		itemID := toolCallItemIDByID[callID]
 		name := toolCallNameByID[callID]
 		args := toolCallArgsByID[callID]
 		sendEvent("response.output_item.done", map[string]any{
-			"output_index": toolCallIndexByID[callID] + 1,
+			"output_index": toolCallOutputIndexByID[callID],
 			"item": map[string]any{
 				"type":      "function_call",
 				"id":        itemID,
@@ -402,25 +402,23 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 		})
 	}
 
-	// Send output_item.done for text message if not yet sent
-	if !sawToolCall && !sentStop {
-		if sentOutputItemAdded {
-			sendEvent("response.output_item.done", map[string]any{
-				"output_index": 0,
-				"item": map[string]any{
-					"type":   "message",
-					"id":     outputItemID,
-					"status": "completed",
-					"role":   "assistant",
-					"content": []any{
-						map[string]any{
-							"type": "output_text",
-							"text": outputText.String(),
-						},
+	// Send output_item.done for the text message if it was opened
+	if sentOutputItemAdded {
+		sendEvent("response.output_item.done", map[string]any{
+			"output_index": messageOutputIndex,
+			"item": map[string]any{
+				"type":   "message",
+				"id":     outputItemID,
+				"status": "completed",
+				"role":   "assistant",
+				"content": []any{
+					map[string]any{
+						"type": "output_text",
+						"text": outputText.String(),
 					},
 				},
-			})
-		}
+			},
+		})
 	}
 
 	// Fallback: send response.created if we never sent it
@@ -434,6 +432,54 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	}
 	if info.OutputTokens == 0 && usageText.Len() > 0 {
 		info.OutputTokens = len(usageText.String()) / 4
+	}
+
+	// Build the completed output in output_index order.
+	var indexedItems []struct {
+		index int
+		item  map[string]any
+	}
+	if sentOutputItemAdded {
+		indexedItems = append(indexedItems, struct {
+			index int
+			item  map[string]any
+		}{
+			index: messageOutputIndex,
+			item: map[string]any{
+				"type":   "message",
+				"id":     outputItemID,
+				"status": "completed",
+				"role":   "assistant",
+				"content": []any{
+					map[string]any{
+						"type": "output_text",
+						"text": outputText.String(),
+					},
+				},
+			},
+		})
+	}
+	for _, callID := range toolCallOrder {
+		indexedItems = append(indexedItems, struct {
+			index int
+			item  map[string]any
+		}{
+			index: toolCallOutputIndexByID[callID],
+			item: map[string]any{
+				"type":      "function_call",
+				"id":        toolCallItemIDByID[callID],
+				"call_id":   callID,
+				"name":      toolCallNameByID[callID],
+				"arguments": toolCallArgsByID[callID],
+			},
+		})
+	}
+	sort.SliceStable(indexedItems, func(i, j int) bool {
+		return indexedItems[i].index < indexedItems[j].index
+	})
+	completedOutput := make([]any, 0, len(indexedItems))
+	for _, entry := range indexedItems {
+		completedOutput = append(completedOutput, entry.item)
 	}
 
 	// Send response.completed
@@ -450,35 +496,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 				}
 				return info.OriginModel
 			}(),
-			"output": func() []any {
-				if sawToolCall {
-					var items []any
-					for callID, itemID := range toolCallItemIDByID {
-						items = append(items, map[string]any{
-							"type":      "function_call",
-							"id":        itemID,
-							"call_id":   callID,
-							"name":      toolCallNameByID[callID],
-							"arguments": toolCallArgsByID[callID],
-						})
-					}
-					return items
-				}
-				return []any{
-					map[string]any{
-						"type":   "message",
-						"id":     outputItemID,
-						"status": "completed",
-						"role":   "assistant",
-						"content": []any{
-							map[string]any{
-								"type": "output_text",
-								"text": outputText.String(),
-							},
-						},
-					},
-				}
-			}(),
+			"output": completedOutput,
 			"usage": map[string]any{
 				"input_tokens":  info.InputTokens,
 				"output_tokens": info.OutputTokens,
@@ -500,18 +518,6 @@ func (a *ResponsesAdaptor) GetModelList() []string {
 
 func (a *ResponsesAdaptor) GetChannelName() string {
 	return "openai-responses"
-}
-
-// countChatRequestTokens provides a rough token count for a chat request.
-func countChatRequestTokens(req *dto.OpenAIChatRequest) int {
-	count := 0
-	for _, msg := range req.Messages {
-		count += 4 // role overhead
-		if s, ok := msg.Content.(string); ok {
-			count += len(s) / 4
-		}
-	}
-	return count
 }
 
 // ResponsesPassthroughAdaptor forwards Responses API requests directly to upstream
@@ -536,19 +542,30 @@ func (a *ResponsesPassthroughAdaptor) SetupRequestHeader(req *http.Header, info 
 }
 
 func (a *ResponsesPassthroughAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, requestBody []byte) (any, error) {
-	// Parse Responses request and only replace model with alias-resolved value
-	var req dto.OpenAIResponsesRequest
+	// Parse Responses request as a generic map to preserve unknown fields,
+	// only replacing model with alias-resolved value.
+	var req map[string]any
 	if err := json.Unmarshal(requestBody, &req); err != nil {
 		return nil, fmt.Errorf("failed to parse responses request: %w", err)
 	}
-	info.OriginModel = req.Model
-	info.UpstreamModel = channel.ResolveModelAlias(req.Model)
-	req.Model = info.UpstreamModel
+	model, _ := req["model"].(string)
+	if model == "" {
+		return nil, fmt.Errorf("model is required")
+	}
+	info.OriginModel = model
+	info.UpstreamModel = channel.ResolveModelAlias(model)
+	req["model"] = info.UpstreamModel
+	if s, ok := req["stream"].(bool); ok && s {
+		info.IsStream = true
+	}
 	return req, nil
 }
 
 func (a *ResponsesPassthroughAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
-	url, _ := a.GetRequestURL(info)
+	url, err := a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequest("POST", url, requestBody)
 	if err != nil {
 		return nil, err
@@ -559,6 +576,7 @@ func (a *ResponsesPassthroughAdaptor) DoRequest(c *gin.Context, info *RelayInfo,
 }
 
 func (a *ResponsesPassthroughAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *RelayInfo) (any, error) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -605,8 +623,8 @@ func (a *ResponsesPassthroughAdaptor) streamPassthrough(c *gin.Context, httpResp
 		}
 
 		// Extract usage from response.completed events
-		if strings.HasPrefix(line, "data: ") {
-			data := strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if data != "[DONE]" {
 				var event dto.ResponsesStreamEvent
 				if json.Unmarshal([]byte(data), &event) == nil {
@@ -619,6 +637,9 @@ func (a *ResponsesPassthroughAdaptor) streamPassthrough(c *gin.Context, httpResp
 				}
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
 	}
 	c.Writer.Flush()
 	return nil

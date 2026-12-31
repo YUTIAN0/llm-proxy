@@ -19,11 +19,11 @@ type ModelStat struct {
 }
 
 type KeyStat struct {
-	Name       string
+	Name         string
 	InputTokens  int64
 	OutputTokens int64
-	Requests   int64
-	ModelStats map[string]*ModelStat
+	Requests     int64
+	ModelStats   map[string]*ModelStat
 }
 
 type StatsManager struct {
@@ -37,9 +37,20 @@ type StatsManager struct {
 	periodStart  time.Time
 }
 
-var statsManager *StatsManager
+var (
+	statsManager   *StatsManager
+	statsManagerMu sync.RWMutex
+)
 
 func InitStats(cfg config.StatsConfig) {
+	statsManagerMu.Lock()
+	old := statsManager
+	statsManager = nil
+	statsManagerMu.Unlock()
+	if old != nil {
+		close(old.stopCh)
+	}
+
 	if !cfg.Enabled {
 		return
 	}
@@ -59,19 +70,27 @@ func InitStats(cfg config.StatsConfig) {
 		}
 	}
 
+	statsManagerMu.Lock()
 	statsManager = sm
+	statsManagerMu.Unlock()
 
 	if sm.interval > 0 {
 		go sm.runTicker()
 	}
 }
 
+func getStatsManager() *StatsManager {
+	statsManagerMu.RLock()
+	sm := statsManager
+	statsManagerMu.RUnlock()
+	return sm
+}
+
 func RecordStats(keyName, model string, inputTokens, outputTokens int) {
-	if statsManager == nil {
+	sm := getStatsManager()
+	if sm == nil {
 		return
 	}
-
-	sm := statsManager
 
 	if keyName == "" {
 		keyName = "(anonymous)"
@@ -99,10 +118,14 @@ func RecordStats(keyName, model string, inputTokens, outputTokens int) {
 	ms.OutputTokens += int64(outputTokens)
 	ms.Requests++
 	sm.windowReqs++
-	currentReqs := sm.windowReqs
+	shouldPrint := false
+	if sm.countTrigger > 0 && sm.windowReqs >= int64(sm.countTrigger) {
+		sm.windowReqs = 0
+		shouldPrint = true
+	}
 	sm.mu.Unlock()
 
-	if sm.countTrigger > 0 && currentReqs >= int64(sm.countTrigger) {
+	if shouldPrint {
 		sm.printAndReset()
 	}
 }
@@ -114,6 +137,9 @@ func (sm *StatsManager) runTicker() {
 	for {
 		select {
 		case <-ticker.C:
+			sm.mu.Lock()
+			sm.windowReqs = 0
+			sm.mu.Unlock()
 			sm.printAndReset()
 		case <-sm.stopCh:
 			return
@@ -123,9 +149,10 @@ func (sm *StatsManager) runTicker() {
 
 func (sm *StatsManager) printAndReset() {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	if len(sm.keyStats) == 0 {
+		sm.periodStart = time.Now()
+		sm.mu.Unlock()
 		return
 	}
 
@@ -217,9 +244,11 @@ func (sm *StatsManager) printAndReset() {
 	b.WriteString(border)
 	b.WriteString("\n")
 
-	log.Print(b.String())
-
-	// Update period start for next output, keep keyStats accumulating from startup
+	// Update period start for the next output, keep keyStats accumulating from startup.
+	// Release the lock before logging so slow log writers do not block request accounting.
 	sm.periodStart = time.Now()
-	sm.windowReqs = 0
+	output := b.String()
+	sm.mu.Unlock()
+
+	log.Print(output)
 }

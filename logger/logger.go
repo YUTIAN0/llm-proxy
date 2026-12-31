@@ -56,12 +56,12 @@ type Fields map[string]any
 
 // Config holds logger configuration
 type Config struct {
-	Level  string `yaml:"level"`
-	File   string `yaml:"file"`
-	MaxSize string `yaml:"max_size"`
-	MaxFiles int   `yaml:"max_files"`
+	Level     string `yaml:"level"`
+	File      string `yaml:"file"`
+	MaxSize   string `yaml:"max_size"`
+	MaxFiles  int    `yaml:"max_files"`
 	AuditFile string `yaml:"audit_file"`
-	Format string `yaml:"format"`
+	Format    string `yaml:"format"`
 }
 
 // Logger is the core logger
@@ -114,10 +114,13 @@ func initDefault() {
 
 // Init initializes the global logger
 func Init(cfg Config) error {
-	if cfg.File == "" && cfg.AuditFile == "" {
-		// No file output, just use stdout
-		initDefault()
-		return nil
+	levelName := cfg.Level
+	if debugEnvEnabled() {
+		levelName = "debug"
+	}
+	format := cfg.Format
+	if format == "" {
+		format = "text"
 	}
 
 	var writers []io.Writer
@@ -136,9 +139,9 @@ func Init(cfg Config) error {
 	}
 
 	global = &Logger{
-		level:  parseLevel(cfg.Level),
+		level:  parseLevel(levelName),
 		writer: io.MultiWriter(writers...),
-		format: cfg.Format,
+		format: format,
 	}
 
 	// Set Go's standard logger to use the same writer so existing log calls still work
@@ -146,6 +149,20 @@ func Init(cfg Config) error {
 	log.SetFlags(0)
 
 	return nil
+}
+
+// debugEnvEnabled reports whether debug logging is enabled via LLM_PROXY_DEBUG.
+func debugEnvEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("LLM_PROXY_DEBUG"))
+	if v == "" {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
 }
 
 // log is the core logging function
@@ -246,12 +263,15 @@ func (rl *RequestLogger) log(level Level, msg string, fields Fields) {
 		return
 	}
 
-	if fields == nil {
-		fields = make(Fields)
+	// Copy before adding request_id so a caller-owned map is not mutated
+	// (and remains safe if reused concurrently).
+	cloned := make(Fields, len(fields)+1)
+	for k, v := range fields {
+		cloned[k] = v
 	}
-	fields["request_id"] = rl.reqID
+	cloned["request_id"] = rl.reqID
 
-	rl.parent.log(level, msg, fields)
+	rl.parent.log(level, msg, cloned)
 }
 
 // Info logs at INFO level

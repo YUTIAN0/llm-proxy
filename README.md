@@ -124,6 +124,7 @@ log:
 | `server.port` | Listen port, default 8080 |
 | `server.timeout` | Upstream request timeout (e.g. `"30s"`), 0 or empty = no timeout |
 | `server.verify_ssl` | Verify upstream TLS certificate, default `true`, set `false` to skip |
+| `server.admin_key` | Optional key protecting `/usage` and `/health/channels` (via `Authorization: Bearer` or `X-API-Key`) |
 | `channels` | Upstream channel list (name, API key, base URL, format, models) |
 | `channels[].passthrough` | Passthrough mode: `"auto"` (default), `"always"`, `"never"` |
 | `default_channel` | Fallback channel when no API key matches |

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"crypto/subtle"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/llm-proxy/channel"
@@ -13,7 +17,7 @@ import (
 	"github.com/llm-proxy/logger"
 	"github.com/llm-proxy/proxy"
 	"github.com/llm-proxy/relay"
-	"github.com/llm-proxy/service" // Add logger import
+	"github.com/llm-proxy/service"
 )
 
 func main() {
@@ -71,7 +75,7 @@ func main() {
 	r.GET("/v1/*path", func(c *gin.Context) {
 		fullPath := c.Param("path")
 		clientAPIKey := extractAPIKey(c)
-		if clientAPIKey != "" && !channel.IsKeyRecognized(clientAPIKey) {
+		if (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
 			return
 		}
@@ -97,6 +101,12 @@ func main() {
 		if strings.HasPrefix(fullPath, "/models/") {
 			modelName := strings.TrimPrefix(fullPath, "/models/")
 			if modelName != "" {
+				if ak, ok := channel.ValidateAPIKey(clientAPIKey); ok {
+					if err := channel.CheckAPIKeyModelPermission(ak, modelName); err != nil {
+						c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+						return
+					}
+				}
 				resolved := channel.ResolveModelAlias(modelName)
 				result := gin.H{
 					"id":       modelName,
@@ -118,7 +128,7 @@ func main() {
 	r.GET("/v1beta/*path", func(c *gin.Context) {
 		fullPath := c.Param("path")
 		clientAPIKey := extractAPIKey(c)
-		if clientAPIKey != "" && !channel.IsKeyRecognized(clientAPIKey) {
+		if (cfg.RequireValidKey || clientAPIKey != "") && !channel.IsKeyRecognized(clientAPIKey) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
 			return
 		}
@@ -145,19 +155,27 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	// GET /health/channels - channel health status
+	// GET /health/channels - channel health status (admin only when admin_key is set)
 	r.GET("/health/channels", func(c *gin.Context) {
+		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
 		health := channel.GetAllHealth()
 		c.JSON(http.StatusOK, gin.H{"channels": health})
 	})
 
 	// GET /usage - usage report (JSON or text)
 	r.GET("/usage", func(c *gin.Context) {
+		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
 		if cfg.Log.AuditFile == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
 			return
 		}
-		entries, err := logger.ReadAuditFile(cfg.Log.AuditFile)
+		entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -175,12 +193,16 @@ func main() {
 
 	// GET /usage/{key} - usage stats for a specific API key
 	r.GET("/usage/:key", func(c *gin.Context) {
+		if !isAdminAuthorized(c, cfg.Server.AdminKey) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
 		keyName := c.Param("key")
 		if cfg.Log.AuditFile == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
 			return
 		}
-		entries, err := logger.ReadAuditFile(cfg.Log.AuditFile)
+		entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -222,7 +244,10 @@ func extractAPIKey(c *gin.Context) string {
 		key = c.GetHeader("x-api-key")
 	}
 	if key == "" {
-		key = strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+		auth := strings.TrimSpace(c.GetHeader("Authorization"))
+		if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			key = strings.TrimSpace(auth[7:])
+		}
 	}
 	if key == "" {
 		key = c.GetHeader("X-Goog-Api-Key")
@@ -231,4 +256,48 @@ func extractAPIKey(c *gin.Context) string {
 		key = c.GetHeader("x-goog-api-key")
 	}
 	return key
+}
+
+// isAdminAuthorized checks the configured admin key using constant-time comparison.
+// If adminKey is empty, admin endpoints are open (backward compatible).
+func isAdminAuthorized(c *gin.Context, adminKey string) bool {
+	if adminKey == "" {
+		return true
+	}
+	key := extractAPIKey(c)
+	if key == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(key), []byte(adminKey)) == 1
+}
+
+// auditCache caches parsed audit entries keyed by file path, invalidated by
+// modification time and size so /usage does not re-read the whole file per request.
+var auditCache = struct {
+	mu      sync.Mutex
+	path    string
+	modTime time.Time
+	size    int64
+	entries []logger.AuditEntry
+}{}
+
+func loadAuditEntriesCached(path string) ([]logger.AuditEntry, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	auditCache.mu.Lock()
+	defer auditCache.mu.Unlock()
+	if auditCache.path == path && auditCache.modTime.Equal(info.ModTime()) && auditCache.size == info.Size() {
+		return auditCache.entries, nil
+	}
+	entries, err := logger.ReadAuditFile(path)
+	if err != nil {
+		return nil, err
+	}
+	auditCache.path = path
+	auditCache.modTime = info.ModTime()
+	auditCache.size = info.Size()
+	auditCache.entries = entries
+	return entries, nil
 }

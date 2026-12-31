@@ -13,19 +13,18 @@ import (
 	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/config"
 	"github.com/llm-proxy/dto"
+	"github.com/llm-proxy/service"
 )
 
 func init() {
 	gin.SetMode(gin.TestMode)
 }
 
-// loadTestConfig loads the test config and initializes global state
+// loadTestConfig loads the test config (pointing channels at a local stub)
+// and initializes global state.
 func loadTestConfig(t *testing.T) *config.Config {
 	t.Helper()
-	cfg, err := config.Load("test_config.yaml")
-	if err != nil {
-		t.Fatalf("failed to load test config: %v", err)
-	}
+	cfg := loadStubConfig(t)
 	// Reset global circuit breakers for each test
 	channelCircuitBreakers = sync.Map{}
 	SetConfig(cfg)
@@ -136,8 +135,8 @@ func TestIntegration_ThinkingSuffixParsingFromConfig(t *testing.T) {
 	}
 
 	tests := []struct {
-		model        string
-		expectedBase string
+		model         string
+		expectedBase  string
 		expectedLevel string
 	}{
 		{"Qwen3-32B-thinking", "Qwen3-32B", "high"},
@@ -379,7 +378,7 @@ func TestIntegration_RelayHandlerRoutesTests(t *testing.T) {
 	// Test unsupported API key
 	w := httptest.NewRecorder()
 	body := map[string]any{
-		"model":  "gpt-4o",
+		"model": "gpt-4o",
 		"messages": []map[string]any{
 			{"role": "user", "content": "Hello"},
 		},
@@ -719,5 +718,217 @@ func TestIntegration_ConfigReload(t *testing.T) {
 	}
 	if len(cfg2.Channels) != len(cfg1.Channels) {
 		t.Errorf("expected same number of channels after reload")
+	}
+}
+
+func TestRegression_OpenAIAdaptorPreservesUnknownFields(t *testing.T) {
+	channel.Init(&config.Config{})
+	adaptor := &OpenAIAdaptor{}
+
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"},"stream_options":{"include_usage":true},"seed":7,"service_tier":"flex"}`
+	converted, err := adaptor.ConvertRequest(nil, &RelayInfo{}, []byte(body))
+	if err != nil {
+		t.Fatalf("ConvertRequest error: %v", err)
+	}
+	req, ok := converted.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map request, got %T", converted)
+	}
+	if rf, ok := req["response_format"].(map[string]any); !ok || rf["type"] != "json_object" {
+		t.Errorf("response_format was dropped or altered: %v", req["response_format"])
+	}
+	if so, ok := req["stream_options"].(map[string]any); !ok || so["include_usage"] != true {
+		t.Errorf("stream_options was dropped or altered: %v", req["stream_options"])
+	}
+	if req["seed"] != float64(7) || req["service_tier"] != "flex" {
+		t.Errorf("unknown fields not preserved: seed=%v service_tier=%v", req["seed"], req["service_tier"])
+	}
+
+	service.InitTokenEncoders()
+	if service.CountRequestMapTokens(req) <= 0 {
+		t.Errorf("expected positive token count for map request")
+	}
+
+	converted, err = adaptor.ConvertRequest(nil, &RelayInfo{ThinkingLevel: "high"}, []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}`))
+	if err != nil {
+		t.Fatalf("ConvertRequest error: %v", err)
+	}
+	if eff := converted.(map[string]any)["reasoning_effort"]; eff != "low" {
+		t.Errorf("expected explicit reasoning_effort low to be preserved, got %v", eff)
+	}
+
+	converted, err = adaptor.ConvertRequest(nil, &RelayInfo{ThinkingLevel: "high"}, []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("ConvertRequest error: %v", err)
+	}
+	if eff := converted.(map[string]any)["reasoning_effort"]; eff != "high" {
+		t.Errorf("expected thinking level to populate reasoning_effort, got %v", eff)
+	}
+}
+
+func TestRegression_OpenAIToGeminiImagesAndToolChoice(t *testing.T) {
+	req := &dto.OpenAIChatRequest{
+		Model: "gemini-pro",
+		Messages: []dto.OpenAIMessage{
+			{
+				Role: "user",
+				Content: []dto.MediaContent{
+					{Type: "text", Text: "look"},
+					{Type: "image_url", ImageURL: &dto.ImageURL{URL: "data:image/png;base64,AAAA"}},
+					{Type: "image_url", ImageURL: &dto.ImageURL{URL: "https://example.com/a.webp?x=1"}},
+				},
+			},
+			{
+				Role: "user",
+				Content: []any{
+					map[string]any{
+						"type":      "image_url",
+						"image_url": map[string]any{"url": "https://example.com/b.png"},
+					},
+				},
+			},
+		},
+		Tools: []dto.OpenAITool{{
+			Type:     "function",
+			Function: &dto.FunctionRequest{Name: "lookup", Parameters: map[string]any{"type": "object"}},
+		}},
+		ToolChoice: map[string]any{"type": "function", "name": "lookup"},
+	}
+
+	geminiReq, err := CovertOpenAI2Gemini(req)
+	if err != nil {
+		t.Fatalf("CovertOpenAI2Gemini error: %v", err)
+	}
+	contents := geminiReq["contents"].([]map[string]any)
+	if len(contents) != 1 {
+		t.Fatalf("expected consecutive user turns to merge into 1 content, got %d", len(contents))
+	}
+	parts := contents[0]["parts"].([]map[string]any)
+	if len(parts) != 4 {
+		t.Fatalf("expected 4 parts (text + 3 images), got %d: %v", len(parts), parts)
+	}
+	if parts[0]["text"] != "look" {
+		t.Errorf("expected text part, got %v", parts[0])
+	}
+	inline, ok := parts[1]["inlineData"].(map[string]any)
+	if !ok || inline["mimeType"] != "image/png" || inline["data"] != "AAAA" {
+		t.Errorf("unexpected inlineData part: %v", parts[1])
+	}
+	fileData, ok := parts[2]["fileData"].(map[string]any)
+	if !ok || fileData["mimeType"] != "image/webp" || fileData["fileUri"] != "https://example.com/a.webp?x=1" {
+		t.Errorf("unexpected fileData part: %v", parts[2])
+	}
+	fileData2, ok := parts[3]["fileData"].(map[string]any)
+	if !ok || fileData2["mimeType"] != "image/png" || fileData2["fileUri"] != "https://example.com/b.png" {
+		t.Errorf("unexpected raw image_url fileData part: %v", parts[3])
+	}
+
+	toolConfig := geminiReq["toolConfig"].(map[string]any)
+	fcc := toolConfig["functionCallingConfig"].(map[string]any)
+	if fcc["mode"] != "ANY" {
+		t.Errorf("expected mode ANY, got %v", fcc["mode"])
+	}
+	names, ok := fcc["allowedFunctionNames"].([]string)
+	if !ok || len(names) != 1 || names[0] != "lookup" {
+		t.Errorf("expected allowedFunctionNames [lookup], got %v", fcc["allowedFunctionNames"])
+	}
+}
+
+func TestRegression_GeminiToOpenAIReverseMultimodalAndSchema(t *testing.T) {
+	channel.Init(&config.Config{})
+	adaptor := &GeminiToOpenAIAdaptor{}
+	body := `{
+		"contents": [{"role":"user","parts":[
+			{"text":"look"},
+			{"inlineData":{"mimeType":"image/png","data":"AAAA"}},
+			{"fileData":{"mimeType":"image/jpeg","fileUri":"https://example.com/x.jpg"}}
+		]}],
+		"generationConfig":{"candidateCount":2,"maxOutputTokens":100},
+		"tools":[{"functionDeclarations":[{"name":"lookup","description":"d","parameters":{
+			"type":"OBJECT",
+			"properties":{
+				"q":{"type":"STRING"},
+				"tags":{"type":"ARRAY","items":{"type":"STRING"}},
+				"count":{"type":"INTEGER"},
+				"maybe":{"type":["STRING","NULL"]}
+			},
+			"required":["q"]
+		}}]}],
+		"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["lookup"]}}
+	}`
+	converted, err := adaptor.ConvertRequest(nil, &RelayInfo{OriginModel: "gemini-pro"}, []byte(body))
+	if err != nil {
+		t.Fatalf("ConvertRequest error: %v", err)
+	}
+	chatReq := converted.(*dto.OpenAIChatRequest)
+	if chatReq.N == nil || *chatReq.N != 2 {
+		t.Errorf("expected candidateCount to map to N=2, got %v", chatReq.N)
+	}
+
+	tc, ok := chatReq.ToolChoice.(map[string]any)
+	if !ok || tc["type"] != "function" {
+		t.Fatalf("expected function tool_choice, got %v", chatReq.ToolChoice)
+	}
+	fn := tc["function"].(map[string]any)
+	if fn["name"] != "lookup" {
+		t.Errorf("expected tool_choice function lookup, got %v", fn)
+	}
+
+	if len(chatReq.Tools) != 1 || chatReq.Tools[0].Function == nil {
+		t.Fatalf("expected one converted tool, got %v", chatReq.Tools)
+	}
+	params := chatReq.Tools[0].Function.Parameters.(map[string]any)
+	if params["type"] != "object" {
+		t.Errorf("expected normalized root type object, got %v", params["type"])
+	}
+	props := params["properties"].(map[string]any)
+	if props["q"].(map[string]any)["type"] != "string" ||
+		props["tags"].(map[string]any)["type"] != "array" ||
+		props["tags"].(map[string]any)["items"].(map[string]any)["type"] != "string" ||
+		props["count"].(map[string]any)["type"] != "integer" {
+		t.Errorf("nested schema types not normalized: %v", props)
+	}
+	nullable, ok := props["maybe"].(map[string]any)["type"].([]any)
+	if !ok || len(nullable) != 2 || nullable[0] != "string" || nullable[1] != "null" {
+		t.Errorf("expected nullable type array normalized, got %v", props["maybe"])
+	}
+
+	if len(chatReq.Messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(chatReq.Messages))
+	}
+	media, ok := chatReq.Messages[0].Content.([]dto.MediaContent)
+	if !ok || len(media) != 3 {
+		t.Fatalf("expected 3 media content parts, got %T %v", chatReq.Messages[0].Content, chatReq.Messages[0].Content)
+	}
+	if media[1].Type != "image_url" || media[1].ImageURL.URL != "data:image/png;base64,AAAA" {
+		t.Errorf("unexpected inline image content: %v", media[1])
+	}
+	if media[2].Type != "image_url" || media[2].ImageURL.URL != "https://example.com/x.jpg" {
+		t.Errorf("unexpected file image content: %v", media[2])
+	}
+}
+
+func TestRegression_OpenAIContentFilterMapsToGeminiSafety(t *testing.T) {
+	adaptor := &GeminiToOpenAIAdaptor{}
+	nonStream := adaptor.convertOpenAIToGemini(map[string]any{
+		"choices": []any{map[string]any{
+			"message":       map[string]any{"content": "x"},
+			"finish_reason": "content_filter",
+		}},
+	}, "m")
+	cands := nonStream["candidates"].([]map[string]any)
+	if cands[0]["finishReason"] != "SAFETY" {
+		t.Errorf("expected non-stream finishReason SAFETY, got %v", cands[0]["finishReason"])
+	}
+
+	stream := adaptor.convertOpenAIStreamChunkToGemini(map[string]any{
+		"choices": []any{map[string]any{
+			"delta":         map[string]any{"content": "x"},
+			"finish_reason": "content_filter",
+		}},
+	}, &geminiStreamState{tools: map[int]*geminiStreamToolCall{}})
+	streamCands := stream["candidates"].([]map[string]any)
+	if streamCands[0]["finishReason"] != "SAFETY" {
+		t.Errorf("expected stream finishReason SAFETY, got %v", streamCands[0]["finishReason"])
 	}
 }

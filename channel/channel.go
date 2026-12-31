@@ -17,15 +17,19 @@ type Manager struct {
 	mu             sync.RWMutex
 }
 
-var manager *Manager
+var manager = &Manager{
+	channels: make(map[string]*config.ChannelConfig),
+	apiKeys:  make(map[string]*config.APIKeyConfig),
+}
 
 func Init(cfg *config.Config) {
-	manager = &Manager{
-		channels:       make(map[string]*config.ChannelConfig),
-		defaultChannel: cfg.DefaultChannel,
-		apiKeys:        make(map[string]*config.APIKeyConfig),
-		cfg:            cfg,
-	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+
+	manager.channels = make(map[string]*config.ChannelConfig, len(cfg.Channels))
+	manager.apiKeys = make(map[string]*config.APIKeyConfig, len(cfg.APIKeys))
+	manager.defaultChannel = cfg.DefaultChannel
+	manager.cfg = cfg
 	for i := range cfg.Channels {
 		ch := &cfg.Channels[i]
 		manager.channels[ch.Name] = ch
@@ -50,15 +54,14 @@ func ResolveAPIKey(apiKey, model string) (*config.ChannelConfig, *config.APIKeyC
 		ch := manager.channels[chName]
 		if ch == nil {
 			// Try resolving model alias for routing
-			resolvedModel := ResolveModelAlias(model)
+			resolvedModel := resolveModelAliasLocked(model)
 			if resolvedModel != model {
 				chName = resolveChannelForModel(ak, resolvedModel)
 				ch = manager.channels[chName]
 			}
 			// If still no match, try to find channel that has this model
 			if ch == nil {
-				resolvedModel := ResolveModelAlias(model)
-				if ch = getChannelForModel(resolvedModel); ch != nil {
+				if ch = getChannelForModelLocked(resolvedModel); ch != nil {
 					chName = ch.Name
 				} else {
 					ch = manager.channels[manager.defaultChannel]
@@ -69,7 +72,13 @@ func ResolveAPIKey(apiKey, model string) (*config.ChannelConfig, *config.APIKeyC
 	}
 
 	// Check if it matches a channel's API key (pass-through mode)
-	for _, ch := range manager.channels {
+	names := make([]string, 0, len(manager.channels))
+	for name := range manager.channels {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ch := manager.channels[name]
 		if ch.APIKey == apiKey {
 			return ch, nil, ch.Name
 		}
@@ -126,24 +135,55 @@ func GetAPIKeyConfig(apiKey string) *config.APIKeyConfig {
 	return manager.apiKeys[apiKey]
 }
 
-// CheckAPIKeyModelPermission returns error if the model is not allowed for this API key
+// CheckAPIKeyModelPermission returns error if the model is not allowed for this API key.
+// Both the requested model name and its resolved alias are checked so denied
+// aliases cannot bypass restrictions and allowed aliases are honored.
 func CheckAPIKeyModelPermission(ak *config.APIKeyConfig, model string) error {
+	resolved := ResolveModelAlias(model)
+	candidates := []string{model}
+	if resolved != model {
+		candidates = append(candidates, resolved)
+	}
 	if len(ak.Denied) > 0 {
 		for _, denied := range ak.Denied {
-			if denied == model {
-				return fmt.Errorf("model %s is not allowed for API key %s", model, ak.Name)
+			for _, m := range candidates {
+				if denied == m {
+					return fmt.Errorf("model %s is not allowed for API key %s", model, ak.Name)
+				}
 			}
 		}
 	}
 	if len(ak.Allowed) > 0 {
 		for _, allowed := range ak.Allowed {
-			if allowed == model {
-				return nil
+			for _, m := range candidates {
+				if allowed == m {
+					return nil
+				}
 			}
 		}
 		return fmt.Errorf("model %s is not in the allowed list for API key %s", model, ak.Name)
 	}
 	return nil
+}
+
+// isModelDenied reports whether model or its resolved alias is in ak.Denied.
+// Caller must not hold manager.mu (it uses the config map directly).
+func isModelDenied(ak *config.APIKeyConfig, model string) bool {
+	if len(ak.Denied) == 0 {
+		return false
+	}
+	resolved := model
+	if manager.cfg != nil && manager.cfg.ModelAliases != nil {
+		if alias, ok := manager.cfg.ModelAliases[model]; ok && alias != "" {
+			resolved = alias
+		}
+	}
+	for _, denied := range ak.Denied {
+		if denied == model || denied == resolved {
+			return true
+		}
+	}
+	return false
 }
 
 func GetByAPIKey(apiKey string) *config.ChannelConfig {
@@ -168,7 +208,13 @@ func GetByFormat(format string) *config.ChannelConfig {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 
-	for _, ch := range manager.channels {
+	names := make([]string, 0, len(manager.channels))
+	for name := range manager.channels {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ch := manager.channels[name]
 		if ch.Format == format {
 			return ch
 		}
@@ -197,6 +243,12 @@ func GetAllChannels() map[string]*config.ChannelConfig {
 func getChannelForModel(model string) *config.ChannelConfig {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
+	return getChannelForModelLocked(model)
+}
+
+// getChannelForModelLocked is the lock-free implementation of getChannelForModel.
+// Caller must hold manager.mu.
+func getChannelForModelLocked(model string) *config.ChannelConfig {
 	// Sort channels by name for deterministic order
 	names := make([]string, 0, len(manager.channels))
 	for name := range manager.channels {
@@ -218,6 +270,12 @@ func getChannelForModel(model string) *config.ChannelConfig {
 func ResolveModelAlias(model string) string {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
+	return resolveModelAliasLocked(model)
+}
+
+// resolveModelAliasLocked is the lock-free implementation of ResolveModelAlias.
+// Caller must hold manager.mu.
+func resolveModelAliasLocked(model string) string {
 	if manager.cfg == nil || manager.cfg.ModelAliases == nil {
 		return model
 	}
@@ -268,30 +326,43 @@ func GetAllowedModels(ak *config.APIKeyConfig) []string {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 
-	// If no allowed list, return all known models
+	// If no allowed list, return all known models (excluding denied ones)
 	if len(ak.Allowed) == 0 {
 		all := make(map[string]bool)
 		// Add all alias keys
 		if manager.cfg.ModelAliases != nil {
-			for k := range manager.cfg.ModelAliases {
+			for k, v := range manager.cfg.ModelAliases {
+				if isModelDenied(ak, k) || (v != "" && isModelDenied(ak, v)) {
+					continue
+				}
 				all[k] = true
 			}
 		}
 		// Add all channel models
 		for _, ch := range manager.channels {
 			for _, m := range ch.Models {
-				all[m] = true
+				if !isModelDenied(ak, m) {
+					all[m] = true
+				}
 			}
 		}
 		result := make([]string, 0, len(all))
 		for k := range all {
 			result = append(result, k)
 		}
+		sort.Strings(result)
 		return result
 	}
 
-	// Return explicitly allowed models
-	return ak.Allowed
+	// Return explicitly allowed models, excluding denied ones
+	result := make([]string, 0, len(ak.Allowed))
+	for _, m := range ak.Allowed {
+		if isModelDenied(ak, m) {
+			continue
+		}
+		result = append(result, m)
+	}
+	return result
 }
 
 // GetAllowedModelsWithAliases returns allowed models plus any aliases that resolve to upstream models in allowed channels.
@@ -315,6 +386,9 @@ func GetAllowedModelsWithAliases(ak *config.APIKeyConfig) []string {
 			if aliasVal == "" {
 				continue
 			}
+			if isModelDenied(ak, aliasKey) || isModelDenied(ak, aliasVal) {
+				continue
+			}
 			// If the alias name itself is not in allowed but resolves to a channel model that IS in allowed
 			if !allowedSet[aliasKey] {
 				// Check if the resolved value is in allowed set or matches a channel model
@@ -329,6 +403,7 @@ func GetAllowedModelsWithAliases(ak *config.APIKeyConfig) []string {
 	for k := range allowedSet {
 		result = append(result, k)
 	}
+	sort.Strings(result)
 	return result
 }
 
@@ -352,6 +427,7 @@ func GetAllChannelModels() []string {
 	for k := range all {
 		result = append(result, k)
 	}
+	sort.Strings(result)
 	return result
 }
 

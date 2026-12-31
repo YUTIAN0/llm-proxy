@@ -35,18 +35,26 @@ func (a *ResponsesCompactAdaptor) SetupRequestHeader(req *http.Header, info *Rel
 }
 
 func (a *ResponsesCompactAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, requestBody []byte) (any, error) {
-	var req dto.OpenAIResponsesCompactRequest
+	// Preserve unknown request fields; only resolve model aliases.
+	var req map[string]any
 	if err := json.Unmarshal(requestBody, &req); err != nil {
 		return nil, fmt.Errorf("failed to parse responses/compact request: %w", err)
 	}
-	info.OriginModel = req.Model
-	info.UpstreamModel = channel.ResolveModelAlias(req.Model)
-	req.Model = info.UpstreamModel
+	model, _ := req["model"].(string)
+	if model == "" {
+		return nil, fmt.Errorf("model is required")
+	}
+	info.OriginModel = model
+	info.UpstreamModel = channel.ResolveModelAlias(model)
+	req["model"] = info.UpstreamModel
 	return req, nil
 }
 
 func (a *ResponsesCompactAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
-	url, _ := a.GetRequestURL(info)
+	url, err := a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	httpReq, err := http.NewRequest("POST", url, requestBody)
 	if err != nil {
 		return nil, err
@@ -57,6 +65,7 @@ func (a *ResponsesCompactAdaptor) DoRequest(c *gin.Context, info *RelayInfo, req
 }
 
 func (a *ResponsesCompactAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *RelayInfo) (any, error) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err

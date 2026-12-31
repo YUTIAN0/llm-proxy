@@ -10,7 +10,7 @@ import (
 // CircuitBreaker tracks per-channel health and prevents requests to known-bad channels.
 type CircuitBreaker struct {
 	mu            sync.Mutex
-	state         string        // "closed", "open", "half-open"
+	state         string // "closed", "open", "half-open"
 	failCount     int
 	successCount  int
 	lastFailTime  time.Time
@@ -48,29 +48,34 @@ func getCircuitBreaker(channelName string) *CircuitBreaker {
 		halfOpenMax:   cfg.HalfOpenMax,
 		createdAt:     time.Now(),
 	}
-	if cfg.Timeout != "" {
-		if d, err := time.ParseDuration(cfg.Timeout); err == nil {
-			cb.timeout = d
-		} else {
-			cb.timeout = 30 * time.Second
-		}
+	if d, err := time.ParseDuration(cfg.Timeout); err == nil && d > 0 {
+		cb.timeout = d
 	} else {
 		cb.timeout = 30 * time.Second
 	}
 
-	// Store the new circuit breaker (may race; the last writer wins, which is fine
-	// because the circuit breaker is a goroutine-safe struct).
-
-	channelCircuitBreakers.Store(channelName, cb)
-	return cb
+	// LoadOrStore avoids replacing a breaker that another goroutine just created.
+	actual, _ := channelCircuitBreakers.LoadOrStore(channelName, cb)
+	return actual.(*CircuitBreaker)
 }
 
-// getCBConfig returns the circuit breaker configuration from global config.
+// getCBConfig returns the circuit breaker configuration from global config,
+// filling defaults for unset fields.
 func getCBConfig() config.CircuitBreakerConfig {
+	cfg := defaultCircuitBreakerConfig()
 	if globalCfg != nil && globalCfg.CircuitBreaker.Enabled {
-		return globalCfg.CircuitBreaker
+		cfg = globalCfg.CircuitBreaker
 	}
-	return defaultCircuitBreakerConfig()
+	if cfg.FailThreshold <= 0 {
+		cfg.FailThreshold = 5
+	}
+	if cfg.HalfOpenMax <= 0 {
+		cfg.HalfOpenMax = 1
+	}
+	if cfg.Timeout == "" {
+		cfg.Timeout = "30s"
+	}
+	return cfg
 }
 
 // Allow returns true if the circuit breaker permits a request.

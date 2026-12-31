@@ -3,16 +3,28 @@ package service
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/llm-proxy/dto"
 	"github.com/tiktoken-go/tokenizer"
 	"github.com/tiktoken-go/tokenizer/codec"
 )
 
-var defaultEncoder tokenizer.Codec
+var (
+	defaultEncoder tokenizer.Codec
+	encoderOnce    sync.Once
+)
 
+// InitTokenEncoders ensures the shared tokenizer is initialized.
 func InitTokenEncoders() {
-	defaultEncoder = codec.NewCl100kBase()
+	_ = getEncoder()
+}
+
+func getEncoder() tokenizer.Codec {
+	encoderOnce.Do(func() {
+		defaultEncoder = codec.NewCl100kBase()
+	})
+	return defaultEncoder
 }
 
 // CountTextToken counts tokens in plain text using tiktoken cl100k_base.
@@ -20,7 +32,7 @@ func CountTextToken(text string) int {
 	if text == "" {
 		return 0
 	}
-	n, _ := defaultEncoder.Count(text)
+	n, _ := getEncoder().Count(text)
 	return n
 }
 
@@ -47,6 +59,98 @@ func CountRequestTokens(req *dto.OpenAIChatRequest) int {
 	}
 
 	return tokens
+}
+
+// CountRequestMapTokens counts input tokens for a raw OpenAI request map while
+// preserving unknown fields during passthrough. Mirrors CountRequestTokens.
+func CountRequestMapTokens(req map[string]any) int {
+	if req == nil {
+		return 0
+	}
+	tokens := 3
+	if msgs, ok := req["messages"].([]any); ok {
+		for _, raw := range msgs {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			tokens += 3
+			if name, ok := m["name"].(string); ok && name != "" {
+				tokens += 1 + CountTextToken(name)
+			}
+			tokens += countContentValueTokens(m["content"])
+			if rc, ok := m["reasoning_content"].(string); ok && rc != "" {
+				tokens += CountTextToken(rc)
+			}
+			if tcs, ok := m["tool_calls"].([]any); ok {
+				for _, rawTC := range tcs {
+					tc, ok := rawTC.(map[string]any)
+					if !ok {
+						continue
+					}
+					if id, ok := tc["id"].(string); ok && id != "" {
+						tokens += CountTextToken(id)
+					}
+					if fn, ok := tc["function"].(map[string]any); ok {
+						if name, ok := fn["name"].(string); ok && name != "" {
+							tokens += CountTextToken(name)
+						}
+						if args, ok := fn["arguments"].(string); ok && args != "" {
+							tokens += CountTextToken(args)
+						}
+					}
+				}
+			}
+		}
+	}
+	if tools, ok := req["tools"].([]any); ok && len(tools) > 0 {
+		tokens += len(tools) * 8
+		for _, raw := range tools {
+			tm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, _ := tm["function"].(map[string]any)
+			if fn == nil {
+				continue
+			}
+			if name, ok := fn["name"].(string); ok {
+				tokens += CountTextToken(name)
+			}
+			if params, ok := fn["parameters"]; ok {
+				tokens += CountTextToken(fmt.Sprintf("%v", params))
+			}
+		}
+	}
+	return tokens
+}
+
+func countContentValueTokens(content any) int {
+	switch c := content.(type) {
+	case string:
+		return CountTextToken(c)
+	case []any:
+		total := 0
+		for _, raw := range c {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := part["text"].(string); ok && t != "" {
+				total += CountTextToken(t)
+			}
+		}
+		return total
+	case []dto.MediaContent:
+		total := 0
+		for _, mc := range c {
+			if mc.Type == "text" {
+				total += CountTextToken(mc.Text)
+			}
+		}
+		return total
+	}
+	return 0
 }
 
 func countMessageTokens(msg dto.OpenAIMessage) int {

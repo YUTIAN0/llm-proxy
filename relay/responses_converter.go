@@ -60,7 +60,14 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 		// function_call_output → tool message
 		if itemType == "function_call_output" {
 			callID, _ := item["call_id"].(string)
-			output, _ := item["output"].(string)
+			output := ""
+			if s, ok := item["output"].(string); ok {
+				output = s
+			} else if item["output"] != nil {
+				if b, err := json.Marshal(item["output"]); err == nil {
+					output = string(b)
+				}
+			}
 			chatReq.Messages = append(chatReq.Messages, dto.OpenAIMessage{
 				Role:       "tool",
 				ToolCallID: callID,
@@ -79,6 +86,9 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 			} else if item["arguments"] != nil {
 				b, _ := json.Marshal(item["arguments"])
 				args = string(b)
+			}
+			if args == "" {
+				args = "{}"
 			}
 			// Attach to last assistant message or create one
 			lastIdx := len(chatReq.Messages) - 1
@@ -109,7 +119,11 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 			continue
 		}
 
-		// Regular message with role
+		// Regular message with role; skip non-message response items such as
+		// "reasoning" or "item_reference" rather than turning them into empty turns.
+		if itemType != "" && itemType != "message" {
+			continue
+		}
 		role, _ := item["role"].(string)
 		if role == "" {
 			role = "user"
@@ -215,12 +229,27 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 				if toolType == "function" {
 					name, _ := tool["name"].(string)
 					desc, _ := tool["description"].(string)
+					params := tool["parameters"]
+					if fn, ok := tool["function"].(map[string]any); ok {
+						if name == "" {
+							name, _ = fn["name"].(string)
+						}
+						if desc == "" {
+							desc, _ = fn["description"].(string)
+						}
+						if params == nil {
+							params = fn["parameters"]
+						}
+					}
+					if params == nil {
+						params = map[string]any{"type": "object", "properties": map[string]any{}}
+					}
 					ot := dto.OpenAITool{
 						Type: "function",
 						Function: &dto.FunctionRequest{
 							Name:        name,
 							Description: desc,
-							Parameters:  tool["parameters"],
+							Parameters:  params,
 						},
 					}
 					chatReq.Tools = append(chatReq.Tools, ot)
@@ -306,10 +335,20 @@ func ChatResponseToResponsesResponse(chatResp map[string]any, model string) (*dt
 
 			content, _ := msg["content"].(string)
 			output := dto.ResponsesOutput{
-				Type: "message",
-				ID:   fmt.Sprintf("msg_%d", time.Now().UnixNano()),
-				Role: role,
+				Type:   "message",
+				ID:     fmt.Sprintf("msg_%d", time.Now().UnixNano()),
+				Role:   role,
 				Status: "completed",
+			}
+
+			// Preserve assistant text alongside tool calls.
+			hasMessage := false
+			if content != "" {
+				output.Content = []dto.ResponsesOutputContent{
+					{Type: "output_text", Text: content},
+				}
+				resp.Output = append(resp.Output, output)
+				hasMessage = true
 			}
 
 			// Check for tool_calls
@@ -323,11 +362,12 @@ func ChatResponseToResponsesResponse(chatResp map[string]any, model string) (*dt
 						fn, _ := tcMap["function"].(map[string]any)
 						name, _ := fn["name"].(string)
 						args, _ := fn["arguments"].(string)
-
-						var argsRaw json.RawMessage
-						if args != "" {
-							argsRaw = json.RawMessage(args)
+						if args == "" {
+							args = "{}"
 						}
+
+						// Responses API expects arguments to be a JSON-encoded string.
+						argsRaw, _ := json.Marshal(args)
 						resp.Output = append(resp.Output, dto.ResponsesOutput{
 							Type:      "function_call",
 							ID:        fmt.Sprintf("fc_%d", time.Now().UnixNano()),
@@ -337,12 +377,7 @@ func ChatResponseToResponsesResponse(chatResp map[string]any, model string) (*dt
 						})
 					}
 				}
-			} else if content != "" {
-				output.Content = []dto.ResponsesOutputContent{
-					{Type: "output_text", Text: content},
-				}
-				resp.Output = append(resp.Output, output)
-			} else {
+			} else if !hasMessage {
 				resp.Output = append(resp.Output, output)
 			}
 		}
@@ -424,11 +459,15 @@ func ChatRequestToResponsesRequest(req *dto.OpenAIChatRequest) (*dto.OpenAIRespo
 				if name == "" {
 					continue
 				}
+				args := tc.Function.Arguments
+				if args == "" {
+					args = "{}"
+				}
 				inputItems = append(inputItems, map[string]any{
 					"type":      "function_call",
 					"call_id":   tc.ID,
 					"name":      name,
-					"arguments": tc.Function.Arguments,
+					"arguments": args,
 				})
 			}
 		}
@@ -455,11 +494,15 @@ func ChatRequestToResponsesRequest(req *dto.OpenAIChatRequest) (*dto.OpenAIRespo
 			if tool.Function == nil {
 				continue
 			}
+			params := tool.Function.Parameters
+			if params == nil {
+				params = map[string]any{"type": "object", "properties": map[string]any{}}
+			}
 			t := map[string]any{
 				"type":        "function",
 				"name":        tool.Function.Name,
 				"description": tool.Function.Description,
-				"parameters":  tool.Function.Parameters,
+				"parameters":  params,
 			}
 			tools = append(tools, t)
 		}
@@ -508,14 +551,14 @@ func ChatRequestToResponsesRequest(req *dto.OpenAIChatRequest) (*dto.OpenAIRespo
 	}
 
 	out := &dto.OpenAIResponsesRequest{
-		Model:           req.Model,
-		Input:           inputRaw,
-		Instructions:    instructionsRaw,
-		Stream:          req.Stream,
-		Temperature:     req.Temperature,
-		ToolChoice:      toolChoiceRaw,
-		Tools:           toolsRaw,
-		TopP:            req.TopP,
+		Model:        req.Model,
+		Input:        inputRaw,
+		Instructions: instructionsRaw,
+		Stream:       req.Stream,
+		Temperature:  req.Temperature,
+		ToolChoice:   toolChoiceRaw,
+		Tools:        toolsRaw,
+		TopP:         req.TopP,
 	}
 	if maxOutputTokens > 0 {
 		out.MaxOutputTokens = &maxOutputTokens
@@ -536,28 +579,26 @@ func ResponsesResponseToChatResponse(resp *dto.OpenAIResponsesResponse, model st
 
 	// Extract tool calls
 	var toolCalls []map[string]any
-	if text == "" && len(resp.Output) > 0 {
-		for _, out := range resp.Output {
-			if out.Type != "function_call" {
-				continue
-			}
-			name := strings.TrimSpace(out.Name)
-			if name == "" {
-				continue
-			}
-			callID := strings.TrimSpace(out.CallID)
-			if callID == "" {
-				callID = strings.TrimSpace(out.ID)
-			}
-			toolCalls = append(toolCalls, map[string]any{
-				"id":   callID,
-				"type": "function",
-				"function": map[string]any{
-					"name":      name,
-					"arguments": out.ArgumentsString(),
-				},
-			})
+	for _, out := range resp.Output {
+		if out.Type != "function_call" {
+			continue
 		}
+		name := strings.TrimSpace(out.Name)
+		if name == "" {
+			continue
+		}
+		callID := strings.TrimSpace(out.CallID)
+		if callID == "" {
+			callID = strings.TrimSpace(out.ID)
+		}
+		toolCalls = append(toolCalls, map[string]any{
+			"id":   callID,
+			"type": "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": out.ArgumentsString(),
+			},
+		})
 	}
 
 	finishReason := "stop"
@@ -571,7 +612,9 @@ func ResponsesResponseToChatResponse(resp *dto.OpenAIResponsesResponse, model st
 	}
 	if len(toolCalls) > 0 {
 		msg["tool_calls"] = toolCalls
-		msg["content"] = nil
+		if text == "" {
+			msg["content"] = nil
+		}
 	}
 
 	result := map[string]any{
@@ -678,7 +721,14 @@ func CompactRequestToChatRequest(req *dto.OpenAIResponsesCompactRequest) (*dto.O
 				itemType, _ := item["type"].(string)
 				if itemType == "function_call_output" {
 					callID, _ := item["call_id"].(string)
-					output, _ := item["output"].(string)
+					output := ""
+					if s, ok := item["output"].(string); ok {
+						output = s
+					} else if item["output"] != nil {
+						if b, err := json.Marshal(item["output"]); err == nil {
+							output = string(b)
+						}
+					}
 					chatReq.Messages = append(chatReq.Messages, dto.OpenAIMessage{
 						Role:       "tool",
 						ToolCallID: callID,
@@ -695,6 +745,9 @@ func CompactRequestToChatRequest(req *dto.OpenAIResponsesCompactRequest) (*dto.O
 					} else if item["arguments"] != nil {
 						b, _ := json.Marshal(item["arguments"])
 						args = string(b)
+					}
+					if args == "" {
+						args = "{}"
 					}
 					lastIdx := len(chatReq.Messages) - 1
 					if lastIdx >= 0 && chatReq.Messages[lastIdx].Role == "assistant" {
@@ -724,9 +777,15 @@ func CompactRequestToChatRequest(req *dto.OpenAIResponsesCompactRequest) (*dto.O
 					continue
 				}
 
+				if itemType != "" && itemType != "message" {
+					continue
+				}
 				role, _ := item["role"].(string)
 				if role == "" {
 					role = "user"
+				}
+				if role == "developer" {
+					role = "system"
 				}
 				content := extractItemContent(item)
 				chatReq.Messages = append(chatReq.Messages, dto.OpenAIMessage{

@@ -97,6 +97,19 @@ func TestParseSize_Invalid(t *testing.T) {
 	}
 }
 
+func TestRequestLogger_DoesNotMutateFields(t *testing.T) {
+	global = &Logger{
+		level:  LevelDebug,
+		writer: &testWriter{},
+		format: "text",
+	}
+	fields := Fields{"key": "value"}
+	(&RequestLogger{parent: global, reqID: "req-1"}).Info("msg", fields)
+	if _, ok := fields["request_id"]; ok {
+		t.Fatalf("caller-owned fields map was mutated: %v", fields)
+	}
+}
+
 type testWriter struct{}
 
 func (w *testWriter) Write(p []byte) (int, error) {

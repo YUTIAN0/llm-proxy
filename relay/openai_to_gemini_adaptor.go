@@ -25,8 +25,11 @@ func (a *OpenAIToGeminiAdaptor) GetRequestURL(info *RelayInfo) (string, error) {
 	if upstreamModel == "" {
 		upstreamModel = info.OriginModel
 	}
-	// Gemini generateContent endpoint
-	return fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", info.BaseURL, upstreamModel), nil
+	// Gemini endpoint depends on stream mode
+	if info.IsStream {
+		return fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", info.BaseURL, upstreamModel), nil
+	}
+	return fmt.Sprintf("%s/v1beta/models/%s:generateContent", info.BaseURL, upstreamModel), nil
 }
 
 func (a *OpenAIToGeminiAdaptor) SetupRequestHeader(req *http.Header, info *RelayInfo) error {
@@ -64,7 +67,10 @@ func (a *OpenAIToGeminiAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 }
 
 func (a *OpenAIToGeminiAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBody io.Reader) (any, error) {
-	url, _ := a.GetRequestURL(info)
+	url, err := a.GetRequestURL(info)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest("POST", url, requestBody)
 	if err != nil {
 		return nil, err
@@ -80,6 +86,7 @@ func (a *OpenAIToGeminiAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 }
 
 func (a *OpenAIToGeminiAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *RelayInfo) (any, error) {
+	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -95,6 +102,7 @@ func (a *OpenAIToGeminiAdaptor) DoResponse(c *gin.Context, resp *http.Response, 
 
 //nolint:errcheck
 func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.Response, info *RelayInfo) error {
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
 		log.Printf("[relay] upstream gemini stream error: status=%d body=%s", resp.StatusCode, string(errBody))
@@ -136,12 +144,12 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 		}
 
 		lineStr := string(line)
-		if !strings.HasPrefix(lineStr, "data: ") {
+		if !strings.HasPrefix(lineStr, "data:") {
 			continue
 		}
 
-		data := strings.TrimPrefix(lineStr, "data: ")
-		if data == "" {
+		data := strings.TrimSpace(strings.TrimPrefix(lineStr, "data:"))
+		if data == "" || data == "[DONE]" {
 			continue
 		}
 
@@ -157,8 +165,12 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 			if pt, ok := usage["promptTokenCount"].(float64); ok {
 				inputTokens = int(pt)
 			}
+			outputTokens = 0
 			if ct, ok := usage["candidatesTokenCount"].(float64); ok {
 				outputTokens = int(ct)
+			}
+			if tt, ok := usage["thoughtsTokenCount"].(float64); ok {
+				outputTokens += int(tt)
 			}
 		}
 
@@ -166,7 +178,10 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 		result["id"] = "chatcmpl-gemini"
 		result["model"] = "gemini"
 
-		chunkData, _ := json.Marshal(result)
+		chunkData, err := json.Marshal(result)
+		if err != nil {
+			continue
+		}
 		c.Writer.WriteString("data: " + string(chunkData) + "\n\n")
 		if !info.FirstTokenRecorded {
 			info.FirstTokenTime = time.Now()
@@ -175,10 +190,21 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 		flusher.Flush()
 
 		if isStop {
+			info.InputTokens = inputTokens
+			info.OutputTokens = outputTokens
+			if info.InputTokens == 0 {
+				info.InputTokens = info.PreCountTokens
+			}
 			c.Writer.WriteString("data: [DONE]\n\n")
 			flusher.Flush()
 			return nil
 		}
+	}
+
+	info.InputTokens = inputTokens
+	info.OutputTokens = outputTokens
+	if info.InputTokens == 0 {
+		info.InputTokens = info.PreCountTokens
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -189,11 +215,6 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 	// Send [DONE] if not already sent
 	_, _ = c.Writer.WriteString("data: [DONE]\n\n")
 	flusher.Flush()
-	info.InputTokens = inputTokens
-	info.OutputTokens = outputTokens
-	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
-	}
 	return nil
 }
 

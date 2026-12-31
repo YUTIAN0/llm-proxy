@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,13 +35,13 @@ type ChannelHealth struct {
 }
 
 type HealthChecker struct {
-	mu                   sync.RWMutex
-	channels             map[string]*ChannelHealth
-	interval             time.Duration
-	timeout              time.Duration
-	unhealthyThreshold   int
-	healthyThreshold     int
-	stopCh               chan struct{}
+	mu                 sync.RWMutex
+	channels           map[string]*ChannelHealth
+	interval           time.Duration
+	timeout            time.Duration
+	unhealthyThreshold int
+	healthyThreshold   int
+	stopCh             chan struct{}
 }
 
 var healthChecker *HealthChecker
@@ -55,6 +56,12 @@ func InitHealthChecker(cfg config.HealthCheckConfig, channels map[string]*config
 		unhealthyThreshold: cfg.UnhealthyThreshold,
 		healthyThreshold:   cfg.HealthyThreshold,
 		stopCh:             make(chan struct{}),
+	}
+	if hc.unhealthyThreshold <= 0 {
+		hc.unhealthyThreshold = 1
+	}
+	if hc.healthyThreshold <= 0 {
+		hc.healthyThreshold = 1
 	}
 
 	if cfg.Interval == "" {
@@ -77,14 +84,22 @@ func InitHealthChecker(cfg config.HealthCheckConfig, channels map[string]*config
 		hc.timeout = 5 * time.Second
 	}
 
+	if healthChecker != nil {
+		select {
+		case <-healthChecker.stopCh:
+		default:
+			close(healthChecker.stopCh)
+		}
+	}
+
 	healthChecker = hc
 
 	// Initialize health status for all channels
 	for name, ch := range channels {
 		hc.channels[name] = &ChannelHealth{
-			Name:    ch.Name,
-			Status:  Unknown,
-			mu:      sync.RWMutex{},
+			Name:   ch.Name,
+			Status: Unknown,
+			mu:     sync.RWMutex{},
 		}
 	}
 
@@ -129,54 +144,47 @@ func (hc *HealthChecker) checkChannel(name string) {
 		return
 	}
 
-	chHealth.mu.Lock()
-	defer chHealth.mu.Unlock()
-
-	// Use the channel's base_url to make a lightweight health check
+	// Use the channel's base_url to make a lightweight, format-appropriate health check
 	ch := GetByName(name)
 	if ch == nil {
+		chHealth.mu.Lock()
 		chHealth.Status = Unhealthy
 		chHealth.LastError = "channel not found"
 		chHealth.LastCheck = time.Now()
+		chHealth.mu.Unlock()
+		return
+	}
+
+	req, err := buildProbeRequest(ch)
+	if err != nil {
+		chHealth.mu.Lock()
+		hc.recordFailureLocked(chHealth, fmt.Sprintf("failed to create request: %v", err))
+		chHealth.LastCheck = time.Now()
+		chHealth.mu.Unlock()
 		return
 	}
 
 	client := proxy.GetClientWithTimeout(hc.timeout)
-	body := []byte(`{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"ping"}],"max_tokens":1}`)
-	req, err := http.NewRequest("POST", ch.BaseURL+"/v1/chat/completions",
-		bytes.NewReader(body))
-	if err != nil {
-		chHealth.Status = Unhealthy
-		chHealth.LastError = fmt.Sprintf("failed to create request: %v", err)
-		chHealth.LastCheck = time.Now()
-		return
-	}
-
-	for k, v := range ch.Headers {
-		req.Header.Set(k, v)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+ch.APIKey)
-
 	start := time.Now()
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)
 
 	if err != nil {
-		chHealth.ConsecutiveFail++
-		chHealth.ConsecutiveOk = 0
-		chHealth.Status = Unhealthy
-		chHealth.LastError = err.Error()
+		chHealth.mu.Lock()
+		hc.recordFailureLocked(chHealth, err.Error())
 		chHealth.LastCheck = time.Now()
 		chHealth.ResponseTime = elapsed
-		log.Printf("[health] channel=%s status=unhealthy error=%s duration=%v", name, err, elapsed)
+		status := chHealth.Status
+		chHealth.mu.Unlock()
+		log.Printf("[health] channel=%s status=%s error=%s duration=%v", name, status, err, elapsed)
 		logger.Error("health check failed",
 			logger.Fields{"code": logger.CodeHealthUnhealthy, "channel": name, "error": err.Error(), "duration": elapsed})
 		return
 	}
-	_, _ = io.ReadAll(resp.Body)
+	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
+	chHealth.mu.Lock()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		chHealth.ConsecutiveOk++
 		chHealth.ConsecutiveFail = 0
@@ -185,18 +193,78 @@ func (hc *HealthChecker) checkChannel(name string) {
 		}
 		chHealth.LastError = ""
 	} else {
-		chHealth.ConsecutiveFail++
-		chHealth.ConsecutiveOk = 0
-		chHealth.Status = Unhealthy
-		chHealth.LastError = fmt.Sprintf("status code %d", resp.StatusCode)
+		hc.recordFailureLocked(chHealth, fmt.Sprintf("status code %d", resp.StatusCode))
 	}
-
 	chHealth.LastCheck = time.Now()
 	chHealth.ResponseTime = elapsed
+	status := chHealth.Status
+	okCount, failCount := chHealth.ConsecutiveOk, chHealth.ConsecutiveFail
+	chHealth.mu.Unlock()
+
 	log.Printf("[health] channel=%s status=%s consecutive_ok=%d consecutive_fail=%d duration=%v",
-		name, chHealth.Status, chHealth.ConsecutiveOk, chHealth.ConsecutiveFail, elapsed)
+		name, status, okCount, failCount, elapsed)
 	logger.Info("health check",
-		logger.Fields{"channel": name, "status": string(chHealth.Status), "consecutive_ok": chHealth.ConsecutiveOk, "consecutive_fail": chHealth.ConsecutiveFail, "duration": elapsed})
+		logger.Fields{"channel": name, "status": string(status), "consecutive_ok": okCount, "consecutive_fail": failCount, "duration": elapsed})
+}
+
+// recordFailureLocked updates failure counters; caller must hold chHealth.mu.
+func (hc *HealthChecker) recordFailureLocked(chHealth *ChannelHealth, msg string) {
+	chHealth.ConsecutiveFail++
+	chHealth.ConsecutiveOk = 0
+	if chHealth.ConsecutiveFail >= hc.unhealthyThreshold {
+		chHealth.Status = Unhealthy
+	}
+	chHealth.LastError = msg
+}
+
+// buildProbeRequest builds a minimal request appropriate for the channel's upstream format.
+func buildProbeRequest(ch *config.ChannelConfig) (*http.Request, error) {
+	baseURL := strings.TrimRight(ch.BaseURL, "/")
+	baseNoV1 := strings.TrimSuffix(baseURL, "/v1")
+	model := "gpt-3.5-turbo"
+	if len(ch.Models) > 0 && ch.Models[0] != "" {
+		model = ch.Models[0]
+	}
+
+	var url string
+	var body []byte
+
+	switch ch.Format {
+	case "claude":
+		url = baseNoV1 + "/v1/messages"
+		body = []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":1}`, model))
+	case "openai_to_gemini":
+		url = fmt.Sprintf("%s/v1beta/models/%s:generateContent", baseURL, model)
+		body = []byte(`{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}`)
+	default:
+		url = baseNoV1 + "/v1/chat/completions"
+		body = []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"ping"}],"max_tokens":1}`, model))
+	}
+
+	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range ch.Headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	switch ch.Format {
+	case "claude":
+		if ch.APIKey != "" {
+			req.Header.Set("x-api-key", ch.APIKey)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+	case "openai_to_gemini":
+		if ch.APIKey != "" {
+			req.Header.Set("x-goog-api-key", ch.APIKey)
+		}
+	default:
+		if ch.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+ch.APIKey)
+		}
+	}
+	return req, nil
 }
 
 // IsHealthy returns true if the channel is healthy or unknown (not yet checked)
@@ -253,13 +321,13 @@ func GetAllHealth() []map[string]any {
 	for _, ch := range hc.channels {
 		ch.mu.RLock()
 		result = append(result, map[string]any{
-			"name":              ch.Name,
-			"status":            ch.Status,
-			"consecutive_fail":  ch.ConsecutiveFail,
-			"consecutive_ok":    ch.ConsecutiveOk,
-			"last_check":        ch.LastCheck,
-			"last_error":        ch.LastError,
-			"response_time_ms":  ch.ResponseTime.Milliseconds(),
+			"name":             ch.Name,
+			"status":           ch.Status,
+			"consecutive_fail": ch.ConsecutiveFail,
+			"consecutive_ok":   ch.ConsecutiveOk,
+			"last_check":       ch.LastCheck,
+			"last_error":       ch.LastError,
+			"response_time_ms": ch.ResponseTime.Milliseconds(),
 		})
 		ch.mu.RUnlock()
 	}

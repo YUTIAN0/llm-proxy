@@ -13,55 +13,55 @@ import (
 
 // Report represents an aggregated usage report
 type Report struct {
-	GeneratedAt  time.Time        `json:"generated_at"`
-	TotalRequests int             `json:"total_requests"`
-	TotalInTokens int             `json:"total_in_tokens"`
-	TotalOutTokens int            `json:"total_out_tokens"`
-	TotalErrors   int             `json:"total_errors"`
-	AvgDurationMS float64         `json:"avg_duration_ms"`
-	AvgFirstTokenMS float64       `json:"avg_first_token_ms,omitempty"`
-	ByAPIKey      []UsageByAPIKey `json:"by_api_key"`
-	ByModel       []UsageByModel  `json:"by_model"`
-	ByChannel     []UsageByChannel `json:"by_channel"`
-	ByHour        []UsageByHour   `json:"by_hour"`
+	GeneratedAt     time.Time        `json:"generated_at"`
+	TotalRequests   int              `json:"total_requests"`
+	TotalInTokens   int              `json:"total_in_tokens"`
+	TotalOutTokens  int              `json:"total_out_tokens"`
+	TotalErrors     int              `json:"total_errors"`
+	AvgDurationMS   float64          `json:"avg_duration_ms"`
+	AvgFirstTokenMS float64          `json:"avg_first_token_ms,omitempty"`
+	ByAPIKey        []UsageByAPIKey  `json:"by_api_key"`
+	ByModel         []UsageByModel   `json:"by_model"`
+	ByChannel       []UsageByChannel `json:"by_channel"`
+	ByHour          []UsageByHour    `json:"by_hour"`
 }
 
 // UsageByAPIKey holds usage stats per API key
 type UsageByAPIKey struct {
-	APIKey       string `json:"api_key"`
-	Requests     int    `json:"requests"`
-	InTokens     int    `json:"in_tokens"`
-	OutTokens    int    `json:"out_tokens"`
-	Errors       int    `json:"errors"`
-	AvgDurationMS int64 `json:"avg_duration_ms"`
+	APIKey        string `json:"api_key"`
+	Requests      int    `json:"requests"`
+	InTokens      int    `json:"in_tokens"`
+	OutTokens     int    `json:"out_tokens"`
+	Errors        int    `json:"errors"`
+	AvgDurationMS int64  `json:"avg_duration_ms"`
 }
 
 // UsageByModel holds usage stats per model
 type UsageByModel struct {
-	Model       string `json:"model"`
-	Requests    int    `json:"requests"`
-	InTokens    int    `json:"in_tokens"`
-	OutTokens   int    `json:"out_tokens"`
-	Errors      int    `json:"errors"`
-	AvgDurationMS int64 `json:"avg_duration_ms"`
+	Model         string `json:"model"`
+	Requests      int    `json:"requests"`
+	InTokens      int    `json:"in_tokens"`
+	OutTokens     int    `json:"out_tokens"`
+	Errors        int    `json:"errors"`
+	AvgDurationMS int64  `json:"avg_duration_ms"`
 }
 
 // UsageByChannel holds usage stats per channel
 type UsageByChannel struct {
-	Channel     string `json:"channel"`
-	Requests    int    `json:"requests"`
-	InTokens    int    `json:"in_tokens"`
-	OutTokens   int    `json:"out_tokens"`
-	Errors      int    `json:"errors"`
-	AvgDurationMS int64 `json:"avg_duration_ms"`
+	Channel       string `json:"channel"`
+	Requests      int    `json:"requests"`
+	InTokens      int    `json:"in_tokens"`
+	OutTokens     int    `json:"out_tokens"`
+	Errors        int    `json:"errors"`
+	AvgDurationMS int64  `json:"avg_duration_ms"`
 }
 
 // UsageByHour holds usage stats per hour
 type UsageByHour struct {
-	Hour        string `json:"hour"`
-	Requests    int    `json:"requests"`
-	InTokens    int    `json:"in_tokens"`
-	OutTokens   int    `json:"out_tokens"`
+	Hour      string `json:"hour"`
+	Requests  int    `json:"requests"`
+	InTokens  int    `json:"in_tokens"`
+	OutTokens int    `json:"out_tokens"`
 }
 
 var reportMu sync.Mutex
@@ -97,7 +97,7 @@ func ReadAuditFile(path string) ([]AuditEntry, error) {
 // GenerateReport generates a usage report from audit entries
 func GenerateReport(entries []AuditEntry) Report {
 	report := Report{
-		GeneratedAt: time.Now(),
+		GeneratedAt:   time.Now(),
 		TotalRequests: len(entries),
 	}
 
@@ -105,6 +105,9 @@ func GenerateReport(entries []AuditEntry) Report {
 	modelStats := make(map[string]*UsageByModel)
 	channelStats := make(map[string]*UsageByChannel)
 	hourStats := make(map[string]*UsageByHour)
+	apiKeyDur := make(map[string]int64)
+	modelDur := make(map[string]int64)
+	channelDur := make(map[string]int64)
 
 	var totalDur, totalFirstToken int64
 	var firstTokenCount int
@@ -133,6 +136,7 @@ func GenerateReport(entries []AuditEntry) Report {
 		apiKeyStats[key].Requests++
 		apiKeyStats[key].InTokens += e.InTokens
 		apiKeyStats[key].OutTokens += e.OutTokens
+		apiKeyDur[key] += e.Duration
 		if e.StatusCode >= 400 {
 			apiKeyStats[key].Errors++
 		}
@@ -145,6 +149,7 @@ func GenerateReport(entries []AuditEntry) Report {
 			modelStats[e.Model].Requests++
 			modelStats[e.Model].InTokens += e.InTokens
 			modelStats[e.Model].OutTokens += e.OutTokens
+			modelDur[e.Model] += e.Duration
 			if e.StatusCode >= 400 {
 				modelStats[e.Model].Errors++
 			}
@@ -158,6 +163,7 @@ func GenerateReport(entries []AuditEntry) Report {
 			channelStats[e.ChannelName].Requests++
 			channelStats[e.ChannelName].InTokens += e.InTokens
 			channelStats[e.ChannelName].OutTokens += e.OutTokens
+			channelDur[e.ChannelName] += e.Duration
 			if e.StatusCode >= 400 {
 				channelStats[e.ChannelName].Errors++
 			}
@@ -184,16 +190,20 @@ func GenerateReport(entries []AuditEntry) Report {
 		report.AvgFirstTokenMS = float64(totalFirstToken) / float64(firstTokenCount)
 	}
 
-	// Calculate averages for API key stats
-	for _, s := range apiKeyStats {
+	// Calculate averages per API key, model, and channel
+	for key, s := range apiKeyStats {
 		if s.Requests > 0 {
-			s.AvgDurationMS = 0 // will need to calculate
+			s.AvgDurationMS = apiKeyDur[key] / int64(s.Requests)
 		}
 	}
-	// Calculate averages for model stats
-	for _, s := range modelStats {
+	for model, s := range modelStats {
 		if s.Requests > 0 {
-			s.AvgDurationMS = 0
+			s.AvgDurationMS = modelDur[model] / int64(s.Requests)
+		}
+	}
+	for ch, s := range channelStats {
+		if s.Requests > 0 {
+			s.AvgDurationMS = channelDur[ch] / int64(s.Requests)
 		}
 	}
 
