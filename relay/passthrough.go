@@ -246,6 +246,13 @@ func RelayPassthroughHandler(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large or unreadable"})
 		return
 	}
+	rawBody, err = prepareSensitiveRequest(info, rawBody)
+	if err != nil {
+		writeSensitiveLimitError(c, err)
+		return
+	}
+	restoreSensitiveWriter := installSensitiveResponseWriter(c, info)
+	defer restoreSensitiveWriter()
 	contentType := c.GetHeader("Content-Type")
 	model, body, upstreamContentType, err := extractAndRewriteModel(rawBody, contentType)
 	if err != nil {

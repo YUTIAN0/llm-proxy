@@ -126,12 +126,10 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		}
 	}
 
-	debugUpstreamBody := string(reqJSON)
-	if len(debugUpstreamBody) > 1000 {
-		debugUpstreamBody = debugUpstreamBody[:1000] + "..."
-	}
 	upstreamURL, _ := adaptor.GetRequestURL(info)
-	debugLog("[PASSTHROUGH REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+	if isDebugEnabled() {
+		debugLog("[PASSTHROUGH REQUEST] url=%s, body=%s", upstreamURL, debugBytesForLog(info, reqJSON, 1000))
+	}
 
 	reader := bytes.NewReader(reqJSON)
 	resp, err := adaptor.DoRequest(c, info, reader)
@@ -146,7 +144,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		recordUpstreamErrorBody(info, bodyBytes)
-		debugLog("[PASSTHROUGH] upstream returned %d, falling back: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		debugLog("[PASSTHROUGH] upstream returned %d, falling back: %s", httpResp.StatusCode, debugBytesForLog(info, bodyBytes, 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -157,7 +155,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		recordUpstreamErrorBody(info, bodyBytes)
-		debugLog("[PASSTHROUGH] retryable upstream status %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		debugLog("[PASSTHROUGH] retryable upstream status %d: %s", httpResp.StatusCode, debugBytesForLog(info, bodyBytes, 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -318,12 +316,10 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 		}
 	}
 
-	debugUpstreamBody := string(reqJSON)
-	if len(debugUpstreamBody) > 1000 {
-		debugUpstreamBody = debugUpstreamBody[:1000] + "..."
-	}
 	upstreamURL, _ := adaptor.GetRequestURL(info)
-	debugLog("[COMPACT REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+	if isDebugEnabled() {
+		debugLog("[COMPACT REQUEST] url=%s, body=%s", upstreamURL, debugBytesForLog(info, reqJSON, 1000))
+	}
 
 	reader := bytes.NewReader(reqJSON)
 	resp, err := adaptor.DoRequest(c, info, reader)
@@ -339,7 +335,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 		bodyBytes, _ := io.ReadAll(httpResp.Body)
 		httpResp.Body.Close()
 		recordUpstreamErrorBody(info, bodyBytes)
-		debugLog("[COMPACT] upstream returned %d: %s", httpResp.StatusCode, truncateStr(string(bodyBytes), 200))
+		debugLog("[COMPACT] upstream returned %d: %s", httpResp.StatusCode, debugBytesForLog(info, bodyBytes, 200))
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -395,11 +391,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 		}
 	}
 
-	debugBody := string(reqJSON)
-	if len(debugBody) > 1000 {
-		debugBody = debugBody[:1000] + "..."
+	if isDebugEnabled() {
+		debugLog("[COMPACT CONVERT] url=%s/v1/chat/completions, body=%s", ch.BaseURL, debugBytesForLog(info, reqJSON, 1000))
 	}
-	debugLog("[COMPACT CONVERT] url=%s/v1/chat/completions, body=%s", ch.BaseURL, debugBody)
 
 	// Build URL
 	upstreamURL := ch.BaseURL
@@ -434,7 +428,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 		respBody, _ := io.ReadAll(httpResp.Body)
 		recordUpstreamErrorBody(info, respBody)
 		logger.Request(info.RequestID).Warn("compact retry trigger",
-			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(respBody), 200)})
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(info.redactLog(string(respBody)), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 

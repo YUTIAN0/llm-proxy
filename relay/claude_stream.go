@@ -19,7 +19,7 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
-		log.Printf("[relay] upstream stream error: status=%d body=%s", resp.StatusCode, string(errBody))
+		log.Printf("[relay] upstream stream error: status=%d body=%s", resp.StatusCode, info.redactLog(string(errBody)))
 		var errResp map[string]any
 		if json.Unmarshal(errBody, &errResp) == nil {
 			c.Status(resp.StatusCode)
@@ -81,14 +81,12 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 			}
 
 			// DEBUG: log first few upstream SSE events
-			if dataStr != "[DONE]" {
-				debugUpstream := dataStr
-				if len(debugUpstream) > 500 {
-					debugUpstream = debugUpstream[:500] + "..."
+			if isDebugEnabled() {
+				if dataStr != "[DONE]" {
+					debugLog("[UPSTREAM SSE] data=%s", debugStringForLog(info, dataStr, 500))
+				} else {
+					debugLog("[UPSTREAM SSE] data=[DONE]")
 				}
-				debugLog("[UPSTREAM SSE] data=%s", debugUpstream)
-			} else {
-				debugLog("[UPSTREAM SSE] data=[DONE]")
 			}
 
 			if dataStr == "[DONE]" {

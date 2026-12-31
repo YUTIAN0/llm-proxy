@@ -3,26 +3,29 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	Server          ServerConfig         `yaml:"server"`
-	Channels        []ChannelConfig      `yaml:"channels"`
-	DefaultChannel  string               `yaml:"default_channel"`
-	ModelAliases    map[string]string    `yaml:"model_aliases"`
-	APIKeys         []APIKeyConfig       `yaml:"api_keys"`
-	Proxy           ProxyConfig          `yaml:"proxy"`
-	RequireValidKey bool                 `yaml:"require_valid_key"` // if true, reject requests with unconfigured API keys
-	Stats           StatsConfig          `yaml:"stats"`
-	Retry           RetryConfig          `yaml:"retry"`
-	ParamOverride   []ParamOverrideRule  `yaml:"param_override"`
-	HealthCheck     HealthCheckConfig    `yaml:"health_check"`
-	CircuitBreaker  CircuitBreakerConfig `yaml:"circuit_breaker"`
-	Routing         RoutingConfig        `yaml:"routing"`
-	Log             LogConfig            `yaml:"log"`
+	Server          ServerConfig          `yaml:"server"`
+	Channels        []ChannelConfig       `yaml:"channels"`
+	DefaultChannel  string                `yaml:"default_channel"`
+	ModelAliases    map[string]string     `yaml:"model_aliases"`
+	APIKeys         []APIKeyConfig        `yaml:"api_keys"`
+	Proxy           ProxyConfig           `yaml:"proxy"`
+	RequireValidKey bool                  `yaml:"require_valid_key"` // if true, reject requests with unconfigured API keys
+	Stats           StatsConfig           `yaml:"stats"`
+	Retry           RetryConfig           `yaml:"retry"`
+	ParamOverride   []ParamOverrideRule   `yaml:"param_override"`
+	HealthCheck     HealthCheckConfig     `yaml:"health_check"`
+	CircuitBreaker  CircuitBreakerConfig  `yaml:"circuit_breaker"`
+	Routing         RoutingConfig         `yaml:"routing"`
+	Log             LogConfig             `yaml:"log"`
+	SensitiveFilter SensitiveFilterConfig `yaml:"sensitive_filter"`
 }
 
 type ServerConfig struct {
@@ -123,6 +126,166 @@ type LogConfig struct {
 	MaxFiles  int    `yaml:"max_files"`  // rotation count, default 3
 	AuditFile string `yaml:"audit_file"` // JSONL consumption audit, "" = disabled
 	Format    string `yaml:"format"`     // "text" or "json", default "text"
+}
+
+// SensitiveFilterConfig controls reversible sensitive-data redaction for
+// requests/responses plus one-way redaction for logs.
+type SensitiveFilterConfig struct {
+	Enabled bool                   `yaml:"enabled"`
+	Request SensitiveRequestConfig `yaml:"request"`
+	Rules   SensitiveRulesConfig   `yaml:"rules"`
+	Limits  SensitiveLimitsConfig  `yaml:"limits"`
+}
+
+type SensitiveRequestConfig struct {
+	Enabled         *bool `yaml:"enabled"`          // default true when master enabled
+	RestoreResponse *bool `yaml:"restore_response"` // default true
+	FilterResponse  *bool `yaml:"filter_response"`  // default true
+	RedactLogs      *bool `yaml:"redact_logs"`      // default true
+}
+
+type SensitiveRulesConfig struct {
+	Password    *bool                       `yaml:"password"`     // default true
+	Secrets     *bool                       `yaml:"secrets"`      // default true
+	PII         *bool                       `yaml:"pii"`          // default true
+	HighEntropy *bool                       `yaml:"high_entropy"` // default false
+	Custom      []SensitiveCustomRuleConfig `yaml:"custom"`
+}
+
+type SensitiveCustomRuleConfig struct {
+	Name    string `yaml:"name"`
+	Enabled *bool  `yaml:"enabled"` // default true
+	Pattern string `yaml:"pattern"`
+	Replace string `yaml:"replace"` // token (default, reversible) or redact
+}
+
+type SensitiveLimitsConfig struct {
+	MaxTokens         int `yaml:"max_tokens"`          // max distinct request vault entries, default 10000
+	MaxBytes          int `yaml:"max_bytes"`           // max original bytes stored in vault, default 1MiB
+	StreamWindowBytes int `yaml:"stream_window_bytes"` // cross-chunk detection window, default 256
+}
+
+const (
+	DefaultSensitiveMaxTokens         = 10000
+	DefaultSensitiveMaxBytes          = 1 << 20
+	DefaultSensitiveStreamWindowBytes = 256
+	MinSensitiveStreamWindowBytes     = 16
+)
+
+type SensitiveCustomRuleResolved struct {
+	Name    string
+	Pattern string
+	Replace string
+}
+
+type SensitiveFilterResolved struct {
+	Enabled           bool
+	RequestEnabled    bool
+	RestoreResponse   bool
+	FilterResponse    bool
+	RedactLogs        bool
+	Password          bool
+	Secrets           bool
+	PII               bool
+	HighEntropy       bool
+	Custom            []SensitiveCustomRuleResolved
+	MaxTokens         int
+	MaxBytes          int
+	StreamWindowBytes int
+}
+
+func boolDefault(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+// Resolved applies defaults to the raw sensitive filter configuration.
+func (s SensitiveFilterConfig) Resolved() SensitiveFilterResolved {
+	r := SensitiveFilterResolved{
+		Enabled:           s.Enabled,
+		RequestEnabled:    boolDefault(s.Request.Enabled, true),
+		RestoreResponse:   boolDefault(s.Request.RestoreResponse, true),
+		FilterResponse:    boolDefault(s.Request.FilterResponse, true),
+		RedactLogs:        boolDefault(s.Request.RedactLogs, true),
+		Password:          boolDefault(s.Rules.Password, true),
+		Secrets:           boolDefault(s.Rules.Secrets, true),
+		PII:               boolDefault(s.Rules.PII, true),
+		HighEntropy:       boolDefault(s.Rules.HighEntropy, false),
+		MaxTokens:         s.Limits.MaxTokens,
+		MaxBytes:          s.Limits.MaxBytes,
+		StreamWindowBytes: s.Limits.StreamWindowBytes,
+	}
+	if r.MaxTokens <= 0 {
+		r.MaxTokens = DefaultSensitiveMaxTokens
+	}
+	if r.MaxBytes <= 0 {
+		r.MaxBytes = DefaultSensitiveMaxBytes
+	}
+	if r.StreamWindowBytes <= 0 {
+		r.StreamWindowBytes = DefaultSensitiveStreamWindowBytes
+	}
+	for _, cr := range s.Rules.Custom {
+		if !boolDefault(cr.Enabled, true) {
+			continue
+		}
+		replace := cr.Replace
+		if replace == "" {
+			replace = "token"
+		}
+		r.Custom = append(r.Custom, SensitiveCustomRuleResolved{
+			Name:    cr.Name,
+			Pattern: cr.Pattern,
+			Replace: replace,
+		})
+	}
+	return r
+}
+
+var sensitiveCustomNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+
+// Validate checks custom rules and limits for the sensitive filter.
+func (s *SensitiveFilterConfig) Validate() error {
+	if s.Limits.MaxTokens < 0 {
+		return fmt.Errorf("sensitive_filter.limits.max_tokens must not be negative")
+	}
+	if s.Limits.MaxBytes < 0 {
+		return fmt.Errorf("sensitive_filter.limits.max_bytes must not be negative")
+	}
+	if s.Limits.StreamWindowBytes < 0 {
+		return fmt.Errorf("sensitive_filter.limits.stream_window_bytes must not be negative")
+	}
+	if s.Limits.StreamWindowBytes > 0 && s.Limits.StreamWindowBytes < MinSensitiveStreamWindowBytes {
+		return fmt.Errorf("sensitive_filter.limits.stream_window_bytes must be at least %d", MinSensitiveStreamWindowBytes)
+	}
+	seen := make(map[string]bool, len(s.Rules.Custom))
+	for i, rule := range s.Rules.Custom {
+		name := strings.TrimSpace(rule.Name)
+		if name == "" {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: name is required", i)
+		}
+		if !sensitiveCustomNamePattern.MatchString(name) {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: invalid name %q (use letters, digits, '_' or '-')", i, rule.Name)
+		}
+		key := strings.ReplaceAll(strings.ToUpper(name), "-", "_")
+		if seen[key] {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: duplicate rule name %q", i, name)
+		}
+		seen[key] = true
+		if rule.Pattern == "" {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: pattern is required", i)
+		}
+		if _, err := regexp.Compile(rule.Pattern); err != nil {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: invalid pattern: %w", i, err)
+		}
+		switch rule.Replace {
+		case "", "token", "redact":
+		default:
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: unsupported replace mode %q", i, rule.Replace)
+		}
+	}
+	return nil
 }
 
 func Load(path string) (*Config, error) {
@@ -264,6 +427,9 @@ func (cfg *Config) Validate() error {
 	}
 	if cfg.Log.MaxFiles < 0 {
 		return fmt.Errorf("log.max_files must not be negative")
+	}
+	if err := cfg.SensitiveFilter.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

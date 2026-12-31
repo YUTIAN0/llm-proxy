@@ -31,6 +31,7 @@ var configPtr atomic.Pointer[config.Config]
 // the hot-reload loop while requests are in flight.
 func SetConfig(cfg *config.Config) {
 	configPtr.Store(cfg)
+	sensitiveEnginePtr.Store(compileSensitiveEngine(cfg))
 }
 
 func currentConfig() *config.Config {
@@ -124,18 +125,23 @@ func RelayHandler(c *gin.Context) {
 		return
 	}
 
-	// DEBUG: log client request headers
-	debugBody := string(body)
-	if len(debugBody) > 1000 {
-		debugBody = debugBody[:1000] + "..."
+	body, err = prepareSensitiveRequest(info, body)
+	if err != nil {
+		writeSensitiveLimitError(c, err)
+		return
 	}
-	debugLog("[CLIENT REQUEST] path=%s, method=%s, body=%s", path, c.Request.Method, debugBody)
-	for k, vv := range c.Request.Header {
-		switch strings.ToLower(k) {
-		case "authorization", "x-api-key", "x-goog-api-key":
-			debugLog("[CLIENT REQUEST] header %s=[REDACTED]", k)
-		default:
-			debugLog("[CLIENT REQUEST] header %s=%s", k, strings.Join(vv, ", "))
+
+	// DEBUG: log client request headers
+	if isDebugEnabled() {
+		debugBody := debugBytesForLog(info, body, 1000)
+		debugLog("[CLIENT REQUEST] path=%s, method=%s, body=%s", path, c.Request.Method, debugBody)
+		for k, vv := range c.Request.Header {
+			switch strings.ToLower(k) {
+			case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "set-cookie":
+				debugLog("[CLIENT REQUEST] header %s=[REDACTED]", k)
+			default:
+				debugLog("[CLIENT REQUEST] header %s=%s", k, debugStringForLog(info, strings.Join(vv, ", "), 0))
+			}
 		}
 	}
 
@@ -153,6 +159,9 @@ func RelayHandler(c *gin.Context) {
 	if c.Query("alt") == "sse" {
 		info.IsStream = true
 	}
+
+	restoreSensitiveWriter := installSensitiveResponseWriter(c, info)
+	defer restoreSensitiveWriter()
 
 	clientAPIKey := extractClientAPIKey(c)
 	info.ClientAPIKey = clientAPIKey
@@ -544,13 +553,11 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		}
 	}
 
-	// DEBUG: log converted request (truncated to 1000 bytes)
-	debugUpstreamBody := string(reqJSON)
-	if len(debugUpstreamBody) > 1000 {
-		debugUpstreamBody = debugUpstreamBody[:1000] + "..."
-	}
 	upstreamURL, _ := adaptor.GetRequestURL(info)
-	debugLog("[UPSTREAM REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+	if isDebugEnabled() {
+		debugUpstreamBody := debugBytesForLog(info, reqJSON, 1000)
+		debugLog("[UPSTREAM REQUEST] url=%s, body=%s", upstreamURL, debugUpstreamBody)
+	}
 	reader := bytes.NewReader(reqJSON)
 
 	resp, err := adaptor.DoRequest(c, info, reader)
@@ -568,7 +575,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		httpResp.Body.Close()
 		recordUpstreamErrorBody(info, body)
 		logger.Request(info.RequestID).Warn("relay retry trigger",
-			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(string(body), 200)})
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayRetryExhausted, "body": truncateStr(info.redactLog(string(body)), 200)})
 		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
 	}
 
@@ -580,7 +587,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		recordUpstreamErrorBody(info, bodyBytes)
 		errMsg := truncateStr(string(bodyBytes), 500)
 		logger.Request(info.RequestID).Error("upstream error",
-			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": errMsg})
+			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": info.redactLog(errMsg)})
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), fmt.Errorf("upstream returned %d", httpResp.StatusCode))
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": errMsg, "type": "upstream_error"}})

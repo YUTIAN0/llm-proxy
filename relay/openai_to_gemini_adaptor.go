@@ -108,7 +108,7 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(resp.Body)
-		log.Printf("[relay] upstream gemini stream error: status=%d body=%s", resp.StatusCode, string(errBody))
+		log.Printf("[relay] upstream gemini stream error: status=%d body=%s", resp.StatusCode, info.redactLog(string(errBody)))
 		c.Status(resp.StatusCode)
 		c.Writer.Write(errBody)
 		return fmt.Errorf("upstream returned %d", resp.StatusCode)

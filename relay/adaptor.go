@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/llm-proxy/sensitive"
 )
 
 // Adaptor defines the interface for protocol conversion between different LLM API formats.
@@ -56,6 +57,7 @@ type RelayInfo struct {
 	UpstreamErrorType      string
 	UpstreamErrorCode      string
 	AuditWritten           bool
+	Sensitive              *sensitive.Session
 }
 
 // SSE event structs to maintain correct field order in JSON output.

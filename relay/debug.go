@@ -176,7 +176,7 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 	}
 
 	if err != nil {
-		fields["error"] = err.Error()
+		fields["error"] = redactLogText(info, err.Error())
 	}
 
 	rl := logger.Request(info.RequestID)
@@ -249,7 +249,7 @@ func writeAuditLog(info *RelayInfo, adaptor Adaptor, statusCode int, duration ti
 		entry.FirstTokenMS = info.FirstTokenLatency.Milliseconds()
 	}
 	if err != nil {
-		entry.Error = err.Error()
+		entry.Error = redactLogText(info, err.Error())
 	}
 	_ = logger.WriteAudit(entry, currentConfig().Log.AuditFile)
 	info.AuditWritten = true
