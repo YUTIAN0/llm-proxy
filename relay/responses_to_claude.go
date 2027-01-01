@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/proxy"
 )
@@ -45,8 +44,8 @@ func (a *ResponsesToClaudeAdaptor) ConvertRequest(c *gin.Context, info *RelayInf
 		return nil, fmt.Errorf("failed to parse responses request: %w", err)
 	}
 
-	info.OriginModel = responsesReq.Model
-	info.UpstreamModel = channel.ResolveModelAlias(responsesReq.Model)
+	setOriginModel(info, responsesReq.Model)
+	info.UpstreamModel = resolveUpstreamModel(info, responsesReq.Model)
 	if responsesReq.Stream != nil && *responsesReq.Stream {
 		info.IsStream = true
 	}
@@ -64,11 +63,12 @@ func (a *ResponsesToClaudeAdaptor) DoRequest(c *gin.Context, info *RelayInfo, re
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&httpReq.Header, info)
+	finalizeUpstreamHeaders(httpReq, info)
 
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	resp, err := client.Do(httpReq)

@@ -63,6 +63,11 @@ type RelayInfo struct {
 	ResponseCache          string // "", "hit", "miss", or "bypass"
 	PromptCacheInjected    int
 	PromptCacheExtendedTTL bool
+	AgentType              string
+	AgentVersion           string
+	UpstreamRequestID      string
+	UpstreamModelOverride  string
+	headerOps              headerOps
 	responseCacheKey       string
 }
 

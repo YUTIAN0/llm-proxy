@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/proxy"
 )
@@ -51,8 +50,8 @@ func (a *OpenAIToGeminiAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 	if model == "" {
 		model = "unknown"
 	}
-	info.OriginModel = model
-	upstreamModel := channel.ResolveModelAlias(model)
+	setOriginModel(info, model)
+	upstreamModel := resolveUpstreamModel(info, model)
 	info.UpstreamModel = upstreamModel
 
 	if openaiReq.Stream != nil && *openaiReq.Stream {
@@ -71,11 +70,12 @@ func (a *OpenAIToGeminiAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 	if err != nil {
 		return nil, err
 	}
-	req, err := newUpstreamRequest(c, "POST", url, requestBody)
+	req, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&req.Header, info)
+	finalizeUpstreamHeaders(req, info)
 
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	resp, err := client.Do(req)

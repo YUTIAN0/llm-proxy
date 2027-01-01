@@ -166,7 +166,7 @@ func buildPassthroughURL(baseURL, path, rawQuery string) string {
 	return url
 }
 
-func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.ChannelConfig, contentType string) {
+func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.ChannelConfig, info *RelayInfo, contentType string) {
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	} else if req.Header.Get("Content-Type") == "" {
@@ -177,22 +177,29 @@ func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.Chann
 			req.Header.Set(name, v)
 		}
 	}
+	apiKey := ""
+	if info != nil {
+		apiKey = info.APIKey
+	}
+	if apiKey == "" && ch.APIKey != "" {
+		apiKey = ch.APIKey
+	}
 	format := ch.Format
 	switch format {
 	case "claude", "claude_to_openai":
-		if ch.APIKey != "" {
-			req.Header.Set("x-api-key", ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
 		}
 		if req.Header.Get("Anthropic-Version") == "" {
 			req.Header.Set("anthropic-version", "2023-06-01")
 		}
 	case "gemini", "gemini_to_openai", "openai_to_gemini":
-		if ch.APIKey != "" {
-			req.Header.Set("x-goog-api-key", ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
 		}
 	default:
-		if ch.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
 	for k, v := range ch.Headers {
@@ -224,9 +231,10 @@ func RelayPassthroughHandler(c *gin.Context) {
 		ClientIP:       c.ClientIP(),
 		UserAgent:      c.Request.UserAgent(),
 		IsStream:       c.GetHeader("Accept") == "text/event-stream" || c.GetHeader("Accept") == "text/event-stream, */*",
-		RequestID:      generateRequestID(),
+		RequestID:      resolveRequestID(c),
 		StartTime:      startTime,
 	}
+	c.Header("X-Request-ID", info.RequestID)
 	var akConfig *config.APIKeyConfig
 	endpoint := endpointLabel(path)
 	defer func() {
@@ -235,6 +243,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 			metrics.ObserveFirstToken(info.FirstTokenLatency)
 		}
 		metrics.ObserveRequest(endpoint, c.Writer.Status(), time.Since(startTime))
+		metrics.ObserveModelRequest(info.OriginModel, info.ChannelName, c.Writer.Status(), time.Since(startTime), info.ResponseCache)
 		if info.InputTokens > 0 || info.OutputTokens > 0 || info.CacheReadTokens > 0 || info.CacheCreationTokens > 0 || info.ReasoningTokens > 0 ||
 			info.InputAudioTokens > 0 || info.InputImageTokens > 0 || info.InputTextTokens > 0 || info.OutputAudioTokens > 0 || info.OutputTextTokens > 0 ||
 			info.AcceptedPredictionTokens > 0 || info.RejectedPredictionTokens > 0 || info.ToolUsePromptTokens > 0 ||
@@ -253,6 +262,10 @@ func RelayPassthroughHandler(c *gin.Context) {
 			})
 		}
 	}()
+
+	if !applyHeaderPolicy(c, info) {
+		return
+	}
 
 	const maxBodyBytes = 64 << 20
 	if c.Request.Body != nil {
@@ -276,8 +289,8 @@ func RelayPassthroughHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to parse request: " + err.Error()})
 		return
 	}
-	info.OriginModel = model
-	info.UpstreamModel = channel.ResolveModelAlias(model)
+	setOriginModel(info, model)
+	info.UpstreamModel = resolveUpstreamModel(info, model)
 	if stream {
 		info.IsStream = true
 	}
@@ -293,7 +306,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 		return
 	}
 
-	candidates, akCfg, akName := channel.ResolveChannelCandidates(clientAPIKey, model)
+	_, akCfg, akName := channel.ResolveChannelCandidates(clientAPIKey, model)
 	akConfig = akCfg
 	if akName != "" {
 		info.ClientAPIKeyName = akName
@@ -305,31 +318,8 @@ func RelayPassthroughHandler(c *gin.Context) {
 		}
 	}
 
-	var explicitCh *config.ChannelConfig
-	if name := c.GetHeader("X-Channel"); name != "" {
-		explicitCh = channel.GetByName(name)
-	}
-	if explicitCh == nil {
-		if targetFormat := c.GetHeader("X-Target-Format"); targetFormat != "" {
-			explicitCh = channel.GetByFormat(targetFormat)
-		}
-	}
-	if explicitCh != nil {
-		rest := make([]*config.ChannelConfig, 0, len(candidates))
-		for _, ch := range candidates {
-			if ch.Name != explicitCh.Name {
-				rest = append(rest, ch)
-			}
-		}
-		candidates = append([]*config.ChannelConfig{explicitCh}, channel.OrderChannels(rest, model, cfg.Routing.Strategy)...)
-	} else {
-		if len(candidates) == 0 {
-			if def := channel.GetDefault(); def != nil {
-				candidates = []*config.ChannelConfig{def}
-			}
-		}
-		candidates = channel.OrderChannels(candidates, model, cfg.Routing.Strategy)
-	}
+	explicitCh := resolveExplicitChannel(c)
+	candidates := buildPassthroughCandidates(c, cfg, clientAPIKey, model, explicitCh)
 	if len(candidates) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no channel configured"})
 		return
@@ -355,168 +345,309 @@ func RelayPassthroughHandler(c *gin.Context) {
 		}
 	}
 
-	if !cfg.Retry.Enabled {
-		candidates = candidates[:1]
-	}
 	prepareResponseCache(c, info, cfg, rawBody, model)
 	if lookupResponseCache(c, info) {
 		return
 	}
-	maxAttempts := cfg.Retry.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 1
+
+	attemptModels := []string{model}
+	trimmedCT := strings.ToLower(upstreamContentType)
+	jsonBody := strings.Contains(trimmedCT, "json") || strings.HasPrefix(strings.TrimSpace(string(body)), "{")
+	if jsonBody {
+		seenModels := map[string]bool{model: true}
+		for _, fm := range fallbackModelsFor(cfg, model) {
+			if fm == "" || seenModels[fm] {
+				continue
+			}
+			seenModels[fm] = true
+			attemptModels = append(attemptModels, fm)
+		}
 	}
-	if maxAttempts > len(candidates) {
-		maxAttempts = len(candidates)
+	maxAttemptsCfg := cfg.Retry.MaxAttempts
+	if maxAttemptsCfg <= 0 {
+		maxAttemptsCfg = 1
 	}
 
-	var lastErr error
-	allBusy := true
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	execute := func() {
+		var lastErr error
+		allBusy := true
+		for modelIdx, planModel := range attemptModels {
+			if isContextCanceled(c) {
+				return
+			}
+			if modelIdx > 0 {
+				info.UpstreamModelOverride = planModel
+				info.UpstreamModel = resolveUpstreamModel(info, model)
+				logger.Request(info.RequestID).Warn("trying fallback model",
+					logger.Fields{"origin_model": model, "fallback_model": planModel})
+			}
+			planCandidates := candidates
+			if modelIdx > 0 {
+				planCandidates = buildPassthroughCandidates(c, cfg, clientAPIKey, planModel, explicitCh)
+			}
+			if len(planCandidates) == 0 {
+				continue
+			}
+			planAttempts := maxAttemptsCfg
+			if planAttempts > len(planCandidates) {
+				planAttempts = len(planCandidates)
+			}
+			for attempt := 0; attempt < planAttempts; attempt++ {
+				if isContextCanceled(c) {
+					return
+				}
+				ch := planCandidates[attempt]
+				info.LastUpstreamStatusCode = 0
+				resetTokenUsage(&info.TokenUsage)
+				info.RetryAfter = 0
+				info.UpstreamErrorType = ""
+				info.UpstreamErrorCode = ""
+				info.AttemptStartTime = time.Time{}
+				info.AuditWritten = false
+				info.APIKey = ""
+				applyChannelUpstreamInfo(info, ch)
+
+				cb := getModelCircuitBreaker(ch.Name, planModel)
+				if cb != nil {
+					allowed := cb.Allow()
+					metrics.SetCircuitBreakerState(ch.Name, planModel, cb.State())
+					if !allowed {
+						lastErr = fmt.Errorf("circuit breaker open for channel %s", ch.Name)
+						continue
+					}
+				}
+				if !channel.TryAcquireChannel(ch.Name) {
+					lastErr = fmt.Errorf("channel %s at max concurrency", ch.Name)
+					metrics.RecordRateLimit("channel_concurrency")
+					continue
+				}
+				allBusy = false
+
+				attemptStart := time.Now()
+				if len(info.AttemptedChannels) == 0 {
+					info.QueueDuration += attemptStart.Sub(startTime)
+				}
+				info.AttemptStartTime = attemptStart
+				info.AttemptedChannels = append(info.AttemptedChannels, ch.Name)
+				bodyForAttempt := body
+				if modelIdx > 0 {
+					bodyForAttempt = rewritePassthroughFallbackBody(body, info, model)
+				}
+
+				// Send with key-pool rotation on auth/quota/rate-limit statuses.
+				totalKeys := len(channel.EffectiveChannelKeys(ch))
+				excludedKeys := make(map[string]bool)
+				var httpResp *http.Response
+				var reqErr error
+				var lastKeyErr error
+				for {
+					key, wait, ok := channel.AcquireChannelKeyExcluding(ch.Name, excludedKeys)
+					if !ok || (wait > 0 && len(excludedKeys) > 0) {
+						if lastKeyErr != nil {
+							reqErr = lastKeyErr
+						} else if wait > 0 {
+							reqErr = fmt.Errorf("all upstream keys cooling down for channel %s", ch.Name)
+						} else {
+							reqErr = fmt.Errorf("no upstream key available for channel %s", ch.Name)
+						}
+						break
+					}
+					info.APIKey = key
+					info.LastUpstreamStatusCode = 0
+					upstreamURL := buildPassthroughURL(ch.BaseURL, path, c.Request.URL.RawQuery)
+					httpReq, buildErr := newUpstreamRequest(c, info, c.Request.Method, upstreamURL, bytes.NewReader(bodyForAttempt))
+					if buildErr != nil {
+						reqErr = buildErr
+						break
+					}
+					setupPassthroughHeaders(httpReq, c, ch, info, upstreamContentType)
+					finalizeUpstreamHeaders(httpReq, info)
+					client := proxy.GetClientWithTimeout(getRequestTimeout())
+					httpResp, reqErr = client.Do(httpReq)
+					if reqErr != nil {
+						break
+					}
+					status := httpResp.StatusCode
+					info.LastUpstreamStatusCode = status
+					if totalKeys > 1 && channel.ShouldCoolDownKey(status) {
+						channel.MarkChannelKeyFailure(ch.Name, key, 0)
+						excludedKeys[key] = true
+						info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+						bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+						httpResp.Body.Close()
+						recordUpstreamErrorBody(info, bodyBytes)
+						reqErr = fmt.Errorf("upstream returned %d", status)
+						if len(excludedKeys) < totalKeys {
+							info.RetryCount++
+							reason := "key_" + strconv.Itoa(status)
+							metrics.RecordRetry(ch.Name, reason)
+							metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
+							logger.Request(info.RequestID).Warn("upstream key failure, rotating key",
+								logger.Fields{"channel": ch.Name, "status": status, "tried": len(excludedKeys)})
+							lastKeyErr = reqErr
+							httpResp = nil
+							continue
+						}
+						httpResp = nil
+						break
+					}
+					if status < 400 {
+						channel.MarkChannelKeySuccess(ch.Name, key)
+					} else if channel.ShouldCoolDownKey(status) {
+						channel.MarkChannelKeyFailure(ch.Name, key, 0)
+					}
+					break
+				}
+				if reqErr != nil {
+					channel.ReleaseChannel(ch.Name)
+					attemptDur := time.Since(attemptStart)
+					info.UpstreamDuration += attemptDur
+					info.AttemptStartTime = time.Time{}
+					if info.LastUpstreamStatusCode > 0 {
+						info.UpstreamErrorType = "upstream_error"
+					} else {
+						info.UpstreamErrorType = classifyRelayError(reqErr)
+					}
+					if cb != nil {
+						cb.RecordFailure()
+						metrics.SetCircuitBreakerState(ch.Name, planModel, cb.State())
+					}
+					metrics.ObserveUpstream(ch.Name, planModel, info.LastUpstreamStatusCode, attemptDur)
+					lastErr = reqErr
+					if isContextCanceled(c) {
+						return
+					}
+					if !cfg.Retry.Enabled || attempt >= planAttempts-1 {
+						break
+					}
+					info.RetryCount++
+					reason := retryReason(reqErr, info.LastUpstreamStatusCode)
+					metrics.RecordRetry(ch.Name, reason)
+					metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
+					delay := policy.delay(attempt, info.RetryAfter)
+					waitStart := time.Now()
+					if !sleepWithContext(c.Request.Context(), delay) {
+						return
+					}
+					info.QueueDuration += time.Since(waitStart)
+					continue
+				}
+				info.LastUpstreamStatusCode = httpResp.StatusCode
+				wrapStreamIdleTimeout(httpResp, info)
+
+				// Retryable status: do not write to the client yet.
+				if httpResp.StatusCode >= 400 && cfg.Retry.Enabled &&
+					policy.retryableStatus(httpResp.StatusCode) && attempt < planAttempts-1 {
+					info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+					bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+					httpResp.Body.Close()
+					recordUpstreamErrorBody(info, bodyBytes)
+					channel.ReleaseChannel(ch.Name)
+					attemptDur := time.Since(attemptStart)
+					info.UpstreamDuration += attemptDur
+					info.AttemptStartTime = time.Time{}
+					if cb != nil {
+						cb.RecordFailure()
+						metrics.SetCircuitBreakerState(ch.Name, planModel, cb.State())
+					}
+					metrics.ObserveUpstream(ch.Name, planModel, httpResp.StatusCode, attemptDur)
+					lastErr = fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+					info.RetryCount++
+					reason := strconv.Itoa(httpResp.StatusCode)
+					metrics.RecordRetry(ch.Name, reason)
+					metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
+					logger.Request(info.RequestID).Warn("passthrough retry",
+						logger.Fields{"channel": ch.Name, "status": httpResp.StatusCode})
+					waitStart := time.Now()
+					if !sleepWithContext(c.Request.Context(), policy.delay(attempt, info.RetryAfter)) {
+						return
+					}
+					info.QueueDuration += time.Since(waitStart)
+					continue
+				}
+
+				// Fall back to the next configured model on upstream errors.
+				if httpResp.StatusCode >= 400 && modelIdx < len(attemptModels)-1 {
+					info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+					bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+					httpResp.Body.Close()
+					recordUpstreamErrorBody(info, bodyBytes)
+					channel.ReleaseChannel(ch.Name)
+					attemptDur := time.Since(attemptStart)
+					info.UpstreamDuration += attemptDur
+					info.AttemptStartTime = time.Time{}
+					if cb != nil {
+						if info.LastUpstreamStatusCode >= 500 {
+							cb.RecordFailure()
+						} else {
+							cb.RecordSuccess()
+						}
+						metrics.SetCircuitBreakerState(ch.Name, planModel, cb.State())
+					}
+					metrics.ObserveUpstream(ch.Name, planModel, info.LastUpstreamStatusCode, attemptDur)
+					lastErr = fmt.Errorf("upstream returned %d", info.LastUpstreamStatusCode)
+					break
+				}
+
+				writeErr := forwardPassthroughResponse(c, httpResp, info)
+				channel.ReleaseChannel(ch.Name)
+				attemptDur := time.Since(attemptStart)
+				info.UpstreamDuration += attemptDur
+				info.AttemptStartTime = time.Time{}
+				metrics.ObserveUpstream(ch.Name, planModel, info.LastUpstreamStatusCode, attemptDur)
+				if cb != nil {
+					if writeErr != nil || info.LastUpstreamStatusCode >= 500 {
+						cb.RecordFailure()
+					} else {
+						cb.RecordSuccess()
+					}
+					metrics.SetCircuitBreakerState(ch.Name, planModel, cb.State())
+				}
+				recordChannelStats(info, planModel)
+				if writeErr != nil {
+					lastErr = writeErr
+					if c.Writer.Written() {
+						logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), writeErr)
+						return
+					}
+					if cfg.Retry.Enabled && attempt < planAttempts-1 {
+						info.RetryCount++
+						reason := retryReason(writeErr, info.LastUpstreamStatusCode)
+						metrics.RecordRetry(ch.Name, reason)
+						metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
+						if !sleepWithContext(c.Request.Context(), policy.delay(attempt, info.RetryAfter)) {
+							return
+						}
+						continue
+					}
+					break
+				}
+				logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), nil)
+				return
+			}
+		}
 		if isContextCanceled(c) {
 			return
 		}
-		ch := candidates[attempt]
-		info.LastUpstreamStatusCode = 0
-		resetTokenUsage(&info.TokenUsage)
-		info.RetryAfter = 0
-		info.UpstreamErrorType = ""
-		info.UpstreamErrorCode = ""
-		info.AttemptStartTime = time.Time{}
-		info.AuditWritten = false
-		info.ChannelName = ch.Name
-		info.APIKey = ch.APIKey
-		info.BaseURL = ch.BaseURL
-		info.CustomHeaders = ch.Headers
-
-		cb := getModelCircuitBreaker(ch.Name, model)
-		if cb != nil {
-			allowed := cb.Allow()
-			metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
-			if !allowed {
-				lastErr = fmt.Errorf("circuit breaker open for channel %s", ch.Name)
-				continue
+		if lastErr == nil {
+			lastErr = fmt.Errorf("all channels failed")
+		}
+		if !c.Writer.Written() {
+			status := http.StatusBadGateway
+			if allBusy {
+				status = http.StatusServiceUnavailable
 			}
-		}
-		if !channel.TryAcquireChannel(ch.Name) {
-			lastErr = fmt.Errorf("channel %s at max concurrency", ch.Name)
-			metrics.RecordRateLimit("channel_concurrency")
-			continue
-		}
-		allBusy = false
-
-		attemptStart := time.Now()
-		if attempt == 0 {
-			info.QueueDuration += attemptStart.Sub(startTime)
-		}
-		info.AttemptStartTime = attemptStart
-		info.AttemptedChannels = append(info.AttemptedChannels, ch.Name)
-		upstreamURL := buildPassthroughURL(ch.BaseURL, path, c.Request.URL.RawQuery)
-		httpReq, reqErr := newUpstreamRequest(c, c.Request.Method, upstreamURL, bytes.NewReader(body))
-		if reqErr == nil {
-			setupPassthroughHeaders(httpReq, c, ch, upstreamContentType)
-		}
-		var httpResp *http.Response
-		if reqErr == nil {
-			client := proxy.GetClientWithTimeout(getRequestTimeout())
-			httpResp, reqErr = client.Do(httpReq)
-		}
-		if reqErr != nil {
-			channel.ReleaseChannel(ch.Name)
-			attemptDur := time.Since(attemptStart)
-			info.UpstreamDuration += attemptDur
-			info.AttemptStartTime = time.Time{}
-			info.UpstreamErrorType = classifyRelayError(reqErr)
-			if cb != nil {
-				cb.RecordFailure()
-				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
+			if !info.AuditWritten {
+				logRelayResponse(info, nil, status, time.Since(startTime), lastErr)
 			}
-			metrics.ObserveUpstream(ch.Name, model, 0, attemptDur)
-			lastErr = reqErr
-			if isContextCanceled(c) || !cfg.Retry.Enabled || attempt >= maxAttempts-1 {
-				break
-			}
-			info.RetryCount++
-			metrics.RecordRetry(ch.Name, retryReason(reqErr, 0))
-			delay := policy.delay(attempt, 0)
-			waitStart := time.Now()
-			if !sleepWithContext(c.Request.Context(), delay) {
-				return
-			}
-			info.QueueDuration += time.Since(waitStart)
-			continue
+			c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
 		}
-		info.LastUpstreamStatusCode = httpResp.StatusCode
-
-		// Retryable status: do not write to the client yet.
-		if httpResp.StatusCode >= 400 && cfg.Retry.Enabled &&
-			policy.retryableStatus(httpResp.StatusCode) && attempt < maxAttempts-1 {
-			info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
-			bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
-			httpResp.Body.Close()
-			recordUpstreamErrorBody(info, bodyBytes)
-			channel.ReleaseChannel(ch.Name)
-			attemptDur := time.Since(attemptStart)
-			info.UpstreamDuration += attemptDur
-			info.AttemptStartTime = time.Time{}
-			if cb != nil {
-				cb.RecordFailure()
-				metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
-			}
-			metrics.ObserveUpstream(ch.Name, model, httpResp.StatusCode, attemptDur)
-			lastErr = fmt.Errorf("upstream returned %d", httpResp.StatusCode)
-			info.RetryCount++
-			metrics.RecordRetry(ch.Name, strconv.Itoa(httpResp.StatusCode))
-			logger.Request(info.RequestID).Warn("passthrough retry",
-				logger.Fields{"channel": ch.Name, "status": httpResp.StatusCode})
-			waitStart := time.Now()
-			if !sleepWithContext(c.Request.Context(), policy.delay(attempt, info.RetryAfter)) {
-				return
-			}
-			info.QueueDuration += time.Since(waitStart)
-			continue
-		}
-
-		writeErr := forwardPassthroughResponse(c, httpResp, info)
-		channel.ReleaseChannel(ch.Name)
-		attemptDur := time.Since(attemptStart)
-		info.UpstreamDuration += attemptDur
-		info.AttemptStartTime = time.Time{}
-		metrics.ObserveUpstream(ch.Name, model, info.LastUpstreamStatusCode, attemptDur)
-		if cb != nil {
-			if info.LastUpstreamStatusCode >= 500 {
-				cb.RecordFailure()
-			} else {
-				cb.RecordSuccess()
-			}
-			metrics.SetCircuitBreakerState(ch.Name, model, cb.State())
-		}
-		recordChannelStats(info, model)
-		if writeErr != nil {
-			lastErr = writeErr
-			logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), writeErr)
-			return
-		}
-		logRelayResponse(info, nil, info.LastUpstreamStatusCode, time.Since(startTime), nil)
+	}
+	if info.responseCacheKey != "" && (info.Sensitive == nil || !info.Sensitive.ResponseActive()) {
+		runWithResponseCacheSingleflight(c, info, execute)
 		return
 	}
-
-	if isContextCanceled(c) {
-		return
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("all channels failed")
-	}
-	if !c.Writer.Written() {
-		status := http.StatusBadGateway
-		if allBusy {
-			status = http.StatusServiceUnavailable
-		}
-		if !info.AuditWritten {
-			logRelayResponse(info, nil, status, time.Since(startTime), lastErr)
-		}
-		c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
-	}
+	execute()
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {
@@ -536,19 +667,29 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *RelayInfo) error {
 	defer resp.Body.Close()
 	contentType := resp.Header.Get("Content-Type")
-	for _, h := range []string{"Content-Type", "Cache-Control", "X-Request-Id", "X-Accel-Buffering"} {
+	for _, h := range []string{"Content-Type", "Cache-Control", "X-Accel-Buffering"} {
 		if v := resp.Header.Get(h); v != "" {
 			c.Header(h, v)
 		}
 	}
+	if info.RequestID != "" {
+		c.Header("X-Request-ID", info.RequestID)
+	}
+	if upstreamID := resp.Header.Get("X-Request-Id"); upstreamID != "" && upstreamID != info.RequestID {
+		info.UpstreamRequestID = upstreamID
+		c.Header("X-Upstream-Request-ID", upstreamID)
+	}
 
 	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		info.IsStream = true
-		c.Header("Cache-Control", "no-cache")
-		c.Header("X-Accel-Buffering", "no")
-		c.Status(resp.StatusCode)
+		wrapStreamIdleTimeout(resp, info)
+		guard, restore := installFirstByteGuard(c)
+		guard.Header().Set("Cache-Control", "no-cache")
+		guard.Header().Set("X-Accel-Buffering", "no")
+		guard.WriteHeader(resp.StatusCode)
 		flusher, _ := c.Writer.(http.Flusher)
 		buf := make([]byte, 32*1024)
+		var streamErr error
 		for {
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
@@ -557,7 +698,8 @@ func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *Relay
 					info.FirstTokenRecorded = true
 				}
 				if _, writeErr := c.Writer.Write(buf[:n]); writeErr != nil {
-					return writeErr
+					streamErr = writeErr
+					break
 				}
 				if flusher != nil {
 					flusher.Flush()
@@ -567,10 +709,18 @@ func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *Relay
 				break
 			}
 			if readErr != nil {
-				return readErr
+				streamErr = readErr
+				break
 			}
 		}
-		return nil
+		restore()
+		if streamErr == nil && !guard.wasCommitted() {
+			streamErr = errEmptyUpstreamStream
+		}
+		if streamErr != nil && info.UpstreamErrorType == "" {
+			info.UpstreamErrorType = classifyStreamError(streamErr)
+		}
+		return streamErr
 	}
 
 	body, err := io.ReadAll(resp.Body)

@@ -278,19 +278,20 @@ func buildProbeRequest(ctx context.Context, ch *config.ChannelConfig) (*http.Req
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	apiKey := FirstChannelKey(ch)
 	switch ch.Format {
 	case "claude":
-		if ch.APIKey != "" {
-			req.Header.Set("x-api-key", ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
 		}
 		req.Header.Set("anthropic-version", "2023-06-01")
 	case "openai_to_gemini":
-		if ch.APIKey != "" {
-			req.Header.Set("x-goog-api-key", ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
 		}
 	default:
-		if ch.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+ch.APIKey)
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
 	return req, nil

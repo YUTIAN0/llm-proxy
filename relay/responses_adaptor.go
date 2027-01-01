@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/proxy"
 )
@@ -44,8 +43,8 @@ func (a *ResponsesAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, reque
 		return nil, fmt.Errorf("failed to parse responses request: %w", err)
 	}
 
-	info.OriginModel = responsesReq.Model
-	info.UpstreamModel = channel.ResolveModelAlias(responsesReq.Model)
+	setOriginModel(info, responsesReq.Model)
+	info.UpstreamModel = resolveUpstreamModel(info, responsesReq.Model)
 	if responsesReq.Stream != nil && *responsesReq.Stream {
 		info.IsStream = true
 	}
@@ -65,11 +64,12 @@ func (a *ResponsesAdaptor) DoRequest(c *gin.Context, info *RelayInfo, requestBod
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&httpReq.Header, info)
+	finalizeUpstreamHeaders(httpReq, info)
 
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	resp, err := client.Do(httpReq)
@@ -615,8 +615,8 @@ func (a *ResponsesPassthroughAdaptor) ConvertRequest(c *gin.Context, info *Relay
 	if model == "" {
 		return nil, fmt.Errorf("model is required")
 	}
-	info.OriginModel = model
-	info.UpstreamModel = channel.ResolveModelAlias(model)
+	setOriginModel(info, model)
+	info.UpstreamModel = resolveUpstreamModel(info, model)
 	req["model"] = info.UpstreamModel
 	if s, ok := req["stream"].(bool); ok && s {
 		info.IsStream = true
@@ -629,11 +629,12 @@ func (a *ResponsesPassthroughAdaptor) DoRequest(c *gin.Context, info *RelayInfo,
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&httpReq.Header, info)
+	finalizeUpstreamHeaders(httpReq, info)
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	return client.Do(httpReq)
 }

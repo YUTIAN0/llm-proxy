@@ -410,6 +410,36 @@ func buildRouter(store *configStore, ready *atomic.Bool, persist *persistenceHan
 		c.JSON(http.StatusOK, buildAdminStats(c.Request.Context(), cfg, persist))
 	})
 
+	// GET /admin/config - redacted running configuration
+	r.GET("/admin/config", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		adminConfigGet(c, cfg)
+	})
+
+	// POST /admin/config/validate - validate a candidate configuration without applying it
+	r.POST("/admin/config/validate", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		adminConfigValidate(c)
+	})
+
+	// GET /admin/cache/stats - response cache, prompt cache and key pool statistics
+	r.GET("/admin/cache/stats", func(c *gin.Context) {
+		cfg := store.get()
+		if !isAdminAuthorized(c, adminKey(cfg)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		adminCacheStats(c, cfg, persist)
+	})
+
 	// GET /admin/errors - query failed requests from the audit log
 	r.GET("/admin/errors", func(c *gin.Context) {
 		cfg := store.get()
@@ -563,6 +593,11 @@ func buildAdminStats(ctx context.Context, cfg *config.Config, persist *persisten
 		"api_key_quotas":   keys,
 		"response_cache":   relay.ResponseCacheSnapshot(ctx),
 		"prompt_cache":     buildPromptCacheStats(cfg, statsSnapshot),
+		"key_pools":        channel.ChannelKeyPoolSnapshot(),
+		"header_policy": gin.H{
+			"enabled": cfg != nil && cfg.HeaderPolicy.Enabled,
+			"rules":   headerPolicyRuleCount(cfg),
+		},
 	}
 }
 
@@ -600,6 +635,13 @@ func buildPromptCacheStats(cfg *config.Config, statsSnapshot map[string]any) gin
 	out["cache_creation_1h_tokens"] = cacheCreate1h
 	out["cache_hit_rate"] = hitRate
 	return out
+}
+
+func headerPolicyRuleCount(cfg *config.Config) int {
+	if cfg == nil {
+		return 0
+	}
+	return len(cfg.HeaderPolicy.Rules)
 }
 
 func anyInt64(v any) int64 {

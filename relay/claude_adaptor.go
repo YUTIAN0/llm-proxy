@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/proxy"
 )
@@ -40,8 +39,8 @@ func (a *ClaudeToOpenAIAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo, 
 
 	model := "unknown"
 	if m, ok := claudeReq["model"].(string); ok {
-		info.OriginModel = m
-		model = channel.ResolveModelAlias(m)
+		setOriginModel(info, m)
+		model = resolveUpstreamModel(info, m)
 		info.UpstreamModel = model
 	}
 
@@ -543,11 +542,12 @@ func (a *ClaudeToOpenAIAdaptor) DoRequest(c *gin.Context, info *RelayInfo, reque
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&httpReq.Header, info)
+	finalizeUpstreamHeaders(httpReq, info)
 
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	resp, err := client.Do(httpReq)

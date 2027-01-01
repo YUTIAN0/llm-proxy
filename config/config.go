@@ -29,17 +29,20 @@ type Config struct {
 	Storage         StorageConfig         `yaml:"storage"`
 	ResponseCache   ResponseCacheConfig   `yaml:"response_cache"`
 	PromptCache     PromptCacheConfig     `yaml:"prompt_cache"`
+	FallbackModels  map[string][]string   `yaml:"fallback_models"`
+	HeaderPolicy    HeaderPolicyConfig    `yaml:"header_policy"`
 }
 
 type ServerConfig struct {
-	Port            int       `yaml:"port"`
-	TLS             TLSConfig `yaml:"tls"`
-	Timeout         string    `yaml:"timeout"`          // request timeout for upstream, e.g. "30s", "0" to disable
-	VerifySSL       *bool     `yaml:"verify_ssl"`       // verify upstream TLS certificate, default true
-	AdminKey        string    `yaml:"admin_key"`        // if set, protects admin and metrics endpoints where required
-	ShutdownTimeout string    `yaml:"shutdown_timeout"` // graceful shutdown wait, default "30s"
-	WatchConfig     *bool     `yaml:"watch_config"`     // poll config file and reload on change (default true; SIGHUP always reloads)
-	WatchInterval   string    `yaml:"watch_interval"`   // config file poll interval, default "5s"
+	Port              int       `yaml:"port"`
+	TLS               TLSConfig `yaml:"tls"`
+	Timeout           string    `yaml:"timeout"`             // request timeout for upstream, e.g. "30s", "0" to disable
+	VerifySSL         *bool     `yaml:"verify_ssl"`          // verify upstream TLS certificate, default true
+	AdminKey          string    `yaml:"admin_key"`           // if set, protects admin and metrics endpoints where required
+	ShutdownTimeout   string    `yaml:"shutdown_timeout"`    // graceful shutdown wait, default "30s"
+	WatchConfig       *bool     `yaml:"watch_config"`        // poll config file and reload on change (default true; SIGHUP always reloads)
+	WatchInterval     string    `yaml:"watch_interval"`      // config file poll interval, default "5s"
+	StreamIdleTimeout string    `yaml:"stream_idle_timeout"` // abort streaming upstream reads idle longer than this (0/empty = disabled)
 }
 
 type TLSConfig struct {
@@ -58,6 +61,38 @@ type ChannelConfig struct {
 	Weight        int               `yaml:"weight"`         // load-balancing weight, default 1
 	Priority      int               `yaml:"priority"`       // higher priority channels are tried first
 	MaxConcurrent int               `yaml:"max_concurrent"` // max in-flight requests, 0 = unlimited
+	APIKeys       []string          `yaml:"api_keys"`       // optional upstream key pool (rotated with APIKey)
+	KeyCooldown   string            `yaml:"key_cooldown"`   // cooldown for a failed pool key, default "60s"
+}
+
+// HeaderPolicyConfig controls agent-aware request filtering, blocking and
+// header rewriting before requests are sent upstream.
+type HeaderPolicyConfig struct {
+	Enabled        bool                  `yaml:"enabled"`
+	DefaultAction  string                `yaml:"default_action"` // allow (default) or deny
+	RemoveHeaders  []string              `yaml:"remove_headers"` // exact names or glob patterns with *
+	SetHeaders     map[string]string     `yaml:"set_headers"`
+	ReplaceHeaders []HeaderReplaceConfig `yaml:"replace_headers"`
+	Rules          []HeaderRuleConfig    `yaml:"rules"`
+}
+
+type HeaderRuleConfig struct {
+	Name           string                `yaml:"name"`
+	Agent          string                `yaml:"agent"`       // agent type match (case-insensitive, supports glob); empty matches any
+	MinVersion     string                `yaml:"min_version"` // inclusive minimum agent version
+	MaxVersion     string                `yaml:"max_version"` // inclusive maximum agent version
+	Action         string                `yaml:"action"`      // allow (default) or deny
+	Status         int                   `yaml:"status"`      // denial HTTP status, default 403
+	Message        string                `yaml:"message"`
+	RemoveHeaders  []string              `yaml:"remove_headers"`
+	SetHeaders     map[string]string     `yaml:"set_headers"`
+	ReplaceHeaders []HeaderReplaceConfig `yaml:"replace_headers"`
+}
+
+type HeaderReplaceConfig struct {
+	Header      string `yaml:"header"`
+	Pattern     string `yaml:"pattern"`     // RE2 regular expression
+	Replacement string `yaml:"replacement"` // regexp.ReplaceAllString replacement
 }
 
 type APIKeyConfig struct {
@@ -427,19 +462,21 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Parse(data)
+}
 
+// Parse decodes and validates a YAML configuration document.
+func Parse(data []byte) (*Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
-
 	if cfg.ModelAliases == nil {
 		cfg.ModelAliases = make(map[string]string)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-
 	return &cfg, nil
 }
 
@@ -507,6 +544,9 @@ func (cfg *Config) Validate() error {
 	if err := validateDuration("server.watch_interval", cfg.Server.WatchInterval, false); err != nil {
 		return err
 	}
+	if err := validateDuration("server.stream_idle_timeout", cfg.Server.StreamIdleTimeout, true); err != nil {
+		return err
+	}
 	switch cfg.Routing.Strategy {
 	case "", "priority", "weighted", "round_robin", "least_connections", "random":
 	default:
@@ -520,6 +560,20 @@ func (cfg *Config) Validate() error {
 		if ch.MaxConcurrent < 0 {
 			return fmt.Errorf("channel %q: max_concurrent must not be negative", ch.Name)
 		}
+		for j, key := range ch.APIKeys {
+			if strings.TrimSpace(key) == "" {
+				return fmt.Errorf("channel %q: api_keys[%d] must not be empty", ch.Name, j)
+			}
+		}
+		if err := validateDuration(fmt.Sprintf("channel %q key_cooldown", ch.Name), ch.KeyCooldown, true); err != nil {
+			return err
+		}
+	}
+	if err := validateFallbackModels(cfg.FallbackModels); err != nil {
+		return err
+	}
+	if err := cfg.HeaderPolicy.Validate(); err != nil {
+		return err
 	}
 	for i := range cfg.APIKeys {
 		ak := &cfg.APIKeys[i]
@@ -592,4 +646,117 @@ func validateDuration(name, value string, allowZero bool) error {
 		return fmt.Errorf("%s: duration must be positive", name)
 	}
 	return nil
+}
+
+var (
+	headerNamePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	headerGlobPattern  = regexp.MustCompile(`^[A-Za-z0-9*][A-Za-z0-9_.*-]*$`)
+	versionStringRegex = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+)*$`)
+)
+
+func validateFallbackModels(m map[string][]string) error {
+	for from, targets := range m {
+		from = strings.TrimSpace(from)
+		if from == "" {
+			return fmt.Errorf("fallback_models: model key must not be empty")
+		}
+		if len(targets) == 0 {
+			return fmt.Errorf("fallback_models[%q]: at least one fallback model is required", from)
+		}
+		for i, target := range targets {
+			target = strings.TrimSpace(target)
+			if target == "" {
+				return fmt.Errorf("fallback_models[%q][%d]: model must not be empty", from, i)
+			}
+			if strings.EqualFold(target, from) {
+				return fmt.Errorf("fallback_models[%q][%d]: model must not reference itself", from, i)
+			}
+		}
+	}
+	return nil
+}
+
+// Validate checks header policy rules, patterns and version bounds.
+func (h *HeaderPolicyConfig) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(h.DefaultAction)) {
+	case "", "allow", "deny":
+	default:
+		return fmt.Errorf("header_policy.default_action %q is not supported (use allow or deny)", h.DefaultAction)
+	}
+	if err := validateHeaderOps("header_policy", h.RemoveHeaders, h.SetHeaders, h.ReplaceHeaders, true); err != nil {
+		return err
+	}
+	for i, rule := range h.Rules {
+		prefix := fmt.Sprintf("header_policy.rules[%d]", i)
+		if rule.Agent != "" {
+			if _, err := globMatchPattern(rule.Agent); err != nil {
+				return fmt.Errorf("%s: invalid agent pattern %q: %w", prefix, rule.Agent, err)
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(rule.Action)) {
+		case "", "allow", "deny":
+		default:
+			return fmt.Errorf("%s: action %q is not supported (use allow or deny)", prefix, rule.Action)
+		}
+		if rule.Status != 0 && (rule.Status < 400 || rule.Status > 599) {
+			return fmt.Errorf("%s: status must be between 400 and 599", prefix)
+		}
+		for name, v := range map[string]string{"min_version": rule.MinVersion, "max_version": rule.MaxVersion} {
+			if v != "" && !versionStringRegex.MatchString(strings.TrimSpace(v)) {
+				return fmt.Errorf("%s: invalid %s %q", prefix, name, v)
+			}
+		}
+		if err := validateHeaderOps(prefix, rule.RemoveHeaders, rule.SetHeaders, rule.ReplaceHeaders, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHeaderOps(prefix string, remove []string, set map[string]string, replace []HeaderReplaceConfig, allowGlobRemove bool) error {
+	for i, name := range remove {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return fmt.Errorf("%s.remove_headers[%d]: header name is required", prefix, i)
+		}
+		if allowGlobRemove {
+			if !headerGlobPattern.MatchString(name) {
+				return fmt.Errorf("%s.remove_headers[%d]: invalid header pattern %q", prefix, i, name)
+			}
+		} else if !headerGlobPattern.MatchString(name) {
+			return fmt.Errorf("%s.remove_headers[%d]: invalid header pattern %q", prefix, i, name)
+		}
+	}
+	for name := range set {
+		if !headerNamePattern.MatchString(strings.TrimSpace(name)) {
+			return fmt.Errorf("%s.set_headers: invalid header name %q", prefix, name)
+		}
+	}
+	for i, rep := range replace {
+		if !headerNamePattern.MatchString(strings.TrimSpace(rep.Header)) {
+			return fmt.Errorf("%s.replace_headers[%d]: invalid header name %q", prefix, i, rep.Header)
+		}
+		if rep.Pattern == "" {
+			return fmt.Errorf("%s.replace_headers[%d]: pattern is required", prefix, i)
+		}
+		if _, err := regexp.Compile(rep.Pattern); err != nil {
+			return fmt.Errorf("%s.replace_headers[%d]: invalid pattern: %w", prefix, i, err)
+		}
+	}
+	return nil
+}
+
+func globMatchPattern(pattern string) (func(string) bool, error) {
+	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	if pattern == "" {
+		return nil, fmt.Errorf("empty pattern")
+	}
+	expr := "^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$"
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	return func(s string) bool {
+		return re.MatchString(strings.ToLower(strings.TrimSpace(s)))
+	}, nil
 }

@@ -60,9 +60,12 @@ func Init(cfg *config.Config) {
 			seenModels[m] = true
 			channelsByModel[m] = append(channelsByModel[m], ch)
 		}
-		if ch.APIKey != "" {
-			if _, exists := channelByAPIKey[ch.APIKey]; !exists {
-				channelByAPIKey[ch.APIKey] = ch
+		for _, key := range EffectiveChannelKeys(ch) {
+			if key == "" {
+				continue
+			}
+			if _, exists := channelByAPIKey[key]; !exists {
+				channelByAPIKey[key] = ch
 			}
 		}
 		if _, exists := channelByFormat[ch.Format]; !exists {
@@ -90,6 +93,7 @@ func Init(cfg *config.Config) {
 	}
 	manager.apiKeyPatterns = apiKeyPatterns
 	initChannelConcurrency(cfg.Channels)
+	initChannelKeyPools(cfg.Channels)
 	resetLoadBalancerState()
 	manager.mu.Unlock()
 }
@@ -315,8 +319,8 @@ func GetByAPIKey(apiKey string) *config.ChannelConfig {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
 
-	for _, ch := range manager.channels {
-		if ch.APIKey == apiKey {
+	if apiKey != "" {
+		if ch := manager.channelByAPIKey[apiKey]; ch != nil {
 			return ch
 		}
 	}

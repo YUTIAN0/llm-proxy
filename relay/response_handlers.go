@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/config"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/logger"
@@ -29,7 +28,7 @@ func handleResponsesAutoDetect(c *gin.Context, path string, mode int, info *Rela
 			model = m.Model
 		}
 	}
-	upstreamModel := channel.ResolveModelAlias(model)
+	upstreamModel := resolveUpstreamModel(info, model)
 
 	// Check passthrough mode
 	if ch.Passthrough == "always" {
@@ -99,14 +98,11 @@ func responsesConversionAdaptor(ch *config.ChannelConfig) Adaptor {
 // doResponsesPassthrough sends a Responses request directly to upstream without conversion.
 func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
 	adaptor := &ResponsesPassthroughAdaptor{}
-	info.APIKey = ch.APIKey
-	info.BaseURL = ch.BaseURL
-	info.ChannelName = ch.Name
-	info.CustomHeaders = ch.Headers
+	applyChannelUpstreamInfo(info, ch)
 	info.Format = "responses"
 	info.UpstreamFormat = "responses"
-	info.OriginModel = bodyModel
-	info.UpstreamModel = channel.ResolveModelAlias(bodyModel)
+	setOriginModel(info, bodyModel)
+	info.UpstreamModel = resolveUpstreamModel(info, bodyModel)
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
@@ -140,6 +136,15 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	}
 	httpResp := resp.(*http.Response)
 	info.LastUpstreamStatusCode = httpResp.StatusCode
+	wrapStreamIdleTimeout(httpResp, info)
+
+	if shouldRotateUpstreamKey(ch, httpResp.StatusCode) {
+		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+		httpResp.Body.Close()
+		recordUpstreamErrorBody(info, bodyBytes)
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
 
 	// Check if upstream returned an error indicating Responses not supported
 	if isResponsesUnsupportedError(httpResp.StatusCode) {
@@ -167,6 +172,9 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		httpResp.Body.Close()
 		info.LastUpstreamStatusCode = httpResp.StatusCode
 		recordUpstreamErrorBody(info, bodyBytes)
+		if hasModelFallback(info.OriginModel) {
+			return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+		}
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(bodyBytes), "type": "upstream_error"}})
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(info.StartTime), nil)
@@ -175,7 +183,13 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 
 	// Success — forward response to client
 	if info.IsStream {
-		if streamErr := adaptor.streamPassthrough(c, httpResp, info); streamErr != nil {
+		guard, restore := installFirstByteGuard(c)
+		streamErr := adaptor.streamPassthrough(c, httpResp, info)
+		restore()
+		if streamErr == nil && guard != nil && !guard.wasCommitted() {
+			streamErr = errEmptyUpstreamStream
+		}
+		if streamErr != nil {
 			if info.UpstreamErrorType == "" {
 				info.UpstreamErrorType = classifyStreamError(streamErr)
 			}
@@ -237,7 +251,7 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 			model = m.Model
 		}
 	}
-	upstreamModel := channel.ResolveModelAlias(model)
+	upstreamModel := resolveUpstreamModel(info, model)
 
 	// Check passthrough mode
 	if ch.Passthrough == "always" {
@@ -274,6 +288,12 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 		return nil
 	}
 
+	// Pooled key failures must rotate keys on the same channel instead of
+	// falling back to compact endpoint conversion.
+	if shouldRotateUpstreamKey(ch, info.LastUpstreamStatusCode) {
+		return err
+	}
+
 	// Passthrough failed — check if it's a "not supported" or upstream routing error
 	// For compact, we're more aggressive with fallback since it's a newer endpoint
 	// and upstream support varies. Any HTTP error (not just 400/404/405) should trigger conversion.
@@ -305,14 +325,11 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 // Returns a non-nil error for any HTTP error so the caller can decide whether to fall back.
 func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *config.ChannelConfig, bodyModel string) (err error) {
 	adaptor := &ResponsesCompactAdaptor{}
-	info.APIKey = ch.APIKey
-	info.BaseURL = ch.BaseURL
-	info.ChannelName = ch.Name
-	info.CustomHeaders = ch.Headers
+	applyChannelUpstreamInfo(info, ch)
 	info.Format = "responses_compact"
 	info.UpstreamFormat = "responses_compact"
-	info.OriginModel = bodyModel
-	info.UpstreamModel = channel.ResolveModelAlias(bodyModel)
+	setOriginModel(info, bodyModel)
+	info.UpstreamModel = resolveUpstreamModel(info, bodyModel)
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
@@ -346,6 +363,7 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	}
 	httpResp := resp.(*http.Response)
 	info.LastUpstreamStatusCode = httpResp.StatusCode
+	wrapStreamIdleTimeout(httpResp, info)
 
 	// Any HTTP error — return error so caller can fall back to conversion
 	if httpResp.StatusCode != http.StatusOK {
@@ -386,12 +404,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 		return fmt.Errorf("failed to parse compact request: %w", err)
 	}
 
-	info.OriginModel = compactReq.Model
-	info.UpstreamModel = channel.ResolveModelAlias(compactReq.Model)
-	info.APIKey = ch.APIKey
-	info.BaseURL = ch.BaseURL
-	info.ChannelName = ch.Name
-	info.CustomHeaders = ch.Headers
+	setOriginModel(info, compactReq.Model)
+	info.UpstreamModel = resolveUpstreamModel(info, compactReq.Model)
+	applyChannelUpstreamInfo(info, ch)
 	info.UpstreamFormat = "openai"
 
 	// Convert compact → chat
@@ -431,15 +446,16 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 
 	// Send request
-	httpReq, err := newUpstreamRequest(c, "POST", upstreamURL, bytes.NewReader(reqJSON))
+	httpReq, err := newUpstreamRequest(c, info, "POST", upstreamURL, bytes.NewReader(reqJSON))
 	if err != nil {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+ch.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+info.APIKey)
 	for k, v := range ch.Headers {
 		httpReq.Header.Set(k, v)
 	}
+	finalizeUpstreamHeaders(httpReq, info)
 
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	httpResp, err := client.Do(httpReq)
@@ -448,6 +464,14 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	}
 	defer httpResp.Body.Close()
 	info.LastUpstreamStatusCode = httpResp.StatusCode
+	wrapStreamIdleTimeout(httpResp, info)
+
+	if shouldRotateUpstreamKey(ch, httpResp.StatusCode) {
+		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+		recordUpstreamErrorBody(info, respBody)
+		return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+	}
 
 	// Check for retry trigger
 	if shouldRetry(httpResp) {
@@ -466,6 +490,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 
 	if httpResp.StatusCode != http.StatusOK {
 		recordUpstreamErrorBody(info, respBody)
+		if hasModelFallback(info.OriginModel) {
+			return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+		}
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(respBody), "type": "upstream_error"}})
 		logRelayResponse(info, &ResponsesCompactAdaptor{}, httpResp.StatusCode, time.Since(info.StartTime), nil)

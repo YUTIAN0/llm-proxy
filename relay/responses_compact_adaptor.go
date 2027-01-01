@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/llm-proxy/channel"
 	"github.com/llm-proxy/dto"
 	"github.com/llm-proxy/proxy"
 )
@@ -44,8 +43,8 @@ func (a *ResponsesCompactAdaptor) ConvertRequest(c *gin.Context, info *RelayInfo
 	if model == "" {
 		return nil, fmt.Errorf("model is required")
 	}
-	info.OriginModel = model
-	info.UpstreamModel = channel.ResolveModelAlias(model)
+	setOriginModel(info, model)
+	info.UpstreamModel = resolveUpstreamModel(info, model)
 	req["model"] = info.UpstreamModel
 	return req, nil
 }
@@ -55,11 +54,12 @@ func (a *ResponsesCompactAdaptor) DoRequest(c *gin.Context, info *RelayInfo, req
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := newUpstreamRequest(c, "POST", url, requestBody)
+	httpReq, err := newUpstreamRequest(c, info, "POST", url, requestBody)
 	if err != nil {
 		return nil, err
 	}
 	_ = a.SetupRequestHeader(&httpReq.Header, info)
+	finalizeUpstreamHeaders(httpReq, info)
 	client := proxy.GetClientWithTimeout(getRequestTimeout())
 	return client.Do(httpReq)
 }

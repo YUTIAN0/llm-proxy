@@ -169,6 +169,15 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 		if info.PromptCacheInjected > 0 {
 			fields["prompt_cache_injected"] = info.PromptCacheInjected
 		}
+		if info.AgentType != "" {
+			fields["agent"] = info.AgentType
+		}
+		if info.AgentVersion != "" {
+			fields["agent_version"] = info.AgentVersion
+		}
+		if info.UpstreamRequestID != "" {
+			fields["upstream_request_id"] = info.UpstreamRequestID
+		}
 
 		if info.IsStream {
 			fields["stream"] = true

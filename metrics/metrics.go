@@ -170,6 +170,7 @@ func NewCollectors() *Collectors {
 // Reset replaces the default collectors (primarily useful for tests).
 func Reset() {
 	defaultCollectors = NewCollectors()
+	resetDimensionMetrics()
 }
 
 func IncInFlight() {
@@ -485,6 +486,7 @@ func Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_ = defaultCollectors.Write(w)
+		_ = writeDimensionMetrics(w)
 	})
 }
 
