@@ -1,10 +1,12 @@
 package responsecache
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -31,6 +33,9 @@ func TestCacheValidation(t *testing.T) {
 	}
 	if _, err := New(Options{TTL: time.Minute, MaxEntries: 1, MaxEntryBytes: 1, Backend: "sqlite"}); err == nil {
 		t.Fatal("expected error for empty sqlite dsn")
+	}
+	if _, err := New(Options{TTL: time.Minute, MaxEntries: 1, MaxEntryBytes: 1, MaxTotalBytes: -1}); err == nil {
+		t.Fatal("expected error for negative max_total_bytes")
 	}
 }
 
@@ -89,11 +94,86 @@ func TestMemoryCacheLifecycleAndStats(t *testing.T) {
 	}
 
 	stats := c.Stats(ctx)
-	if !stats.Enabled || stats.Backend != "memory" || stats.Entries != 2 || stats.Hits != 2 || stats.Misses != 2 || stats.Stores != 3 || stats.Skipped != 2 {
+	if !stats.Enabled || stats.Backend != "memory" || stats.Entries != 2 || stats.Hits != 2 || stats.Misses != 2 || stats.Stores != 3 || stats.Skipped != 2 ||
+		stats.TotalBytes != 16 || stats.MaxTotalBytes != DefaultMaxTotalBytes {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 	if stats.HitRate <= 0 || stats.HitRate >= 1 {
 		t.Fatalf("unexpected hit rate: %v", stats.HitRate)
+	}
+}
+
+func TestMemoryCacheMaxTotalBytes(t *testing.T) {
+	ctx := context.Background()
+	c := newTestCache(t, Options{
+		Backend:       "memory",
+		TTL:           time.Minute,
+		MaxEntries:    100,
+		MaxEntryBytes: 10,
+		MaxTotalBytes: 10,
+	})
+	if c.MaxTotalBytes() != 10 {
+		t.Fatalf("MaxTotalBytes = %d, want 10", c.MaxTotalBytes())
+	}
+	if err := c.Put(ctx, "k1", Entry{StatusCode: 200, Body: []byte("aaaaaa")}); err != nil {
+		t.Fatalf("put k1: %v", err)
+	}
+	if err := c.Put(ctx, "k2", Entry{StatusCode: 200, Body: []byte("bbbb")}); err != nil {
+		t.Fatalf("put k2: %v", err)
+	}
+	stats := c.Stats(ctx)
+	if stats.Entries != 2 || stats.TotalBytes != 10 || stats.MaxTotalBytes != 10 {
+		t.Fatalf("unexpected stats after filling budget: %+v", stats)
+	}
+	// Oversized entries are skipped even when max_entries allows them.
+	if err := c.Put(ctx, "big", Entry{StatusCode: 200, Body: []byte("12345678901")}); err != nil {
+		t.Fatalf("put big: %v", err)
+	}
+	// Adding k3 exceeds the total byte budget; oldest k1 is evicted.
+	if err := c.Put(ctx, "k3", Entry{StatusCode: 200, Body: []byte("ccc")}); err != nil {
+		t.Fatalf("put k3: %v", err)
+	}
+	if _, ok, _ := c.Lookup(ctx, "k1"); ok {
+		t.Fatal("expected k1 evicted by max_total_bytes")
+	}
+	if _, ok, _ := c.Lookup(ctx, "k2"); !ok {
+		t.Fatal("expected k2 retained")
+	}
+	if _, ok, _ := c.Lookup(ctx, "k3"); !ok {
+		t.Fatal("expected k3 retained")
+	}
+	stats = c.Stats(ctx)
+	if stats.Entries != 2 || stats.TotalBytes != 7 || stats.Skipped != 1 {
+		t.Fatalf("unexpected stats after byte eviction: %+v", stats)
+	}
+	// Overwriting k2 grows its body; k3 becomes the oldest and is evicted.
+	if err := c.Put(ctx, "k2", Entry{StatusCode: 200, Body: []byte("12345678")}); err != nil {
+		t.Fatalf("overwrite k2: %v", err)
+	}
+	if _, ok, _ := c.Lookup(ctx, "k3"); ok {
+		t.Fatal("expected k3 evicted after k2 grow")
+	}
+	if entry, ok, _ := c.Lookup(ctx, "k2"); !ok || string(entry.Body) != "12345678" {
+		t.Fatalf("expected updated k2 retained: ok=%v entry=%+v", ok, entry)
+	}
+	if stats := c.Stats(ctx); stats.TotalBytes != 8 {
+		t.Fatalf("total bytes after overwrite = %d, want 8", stats.TotalBytes)
+	}
+
+	// An entry larger than the total budget is skipped even if it fits
+	// max_entry_bytes.
+	small := newTestCache(t, Options{
+		Backend:       "memory",
+		TTL:           time.Minute,
+		MaxEntries:    10,
+		MaxEntryBytes: 10,
+		MaxTotalBytes: 4,
+	})
+	if err := small.Put(ctx, "k", Entry{StatusCode: 200, Body: []byte("12345")}); err != nil {
+		t.Fatalf("put small cache: %v", err)
+	}
+	if stats := small.Stats(ctx); stats.Entries != 0 || stats.Skipped != 1 {
+		t.Fatalf("expected entry over max_total_bytes skipped: %+v", stats)
 	}
 }
 
@@ -170,6 +250,51 @@ func TestSQLiteCachePersistenceAndLimits(t *testing.T) {
 	}
 }
 
+func TestSQLiteCacheMaxTotalBytes(t *testing.T) {
+	ctx := context.Background()
+	c := newTestCache(t, Options{
+		Backend:       "sqlite",
+		DSN:           filepath.Join(t.TempDir(), "cache.db"),
+		TTL:           time.Minute,
+		MaxEntries:    100,
+		MaxEntryBytes: 10,
+		MaxTotalBytes: 10,
+	})
+	for _, item := range []struct {
+		key  string
+		body string
+	}{
+		{"a", "aaaaaa"},
+		{"b", "bbbb"},
+		{"c", "ccc"},
+	} {
+		time.Sleep(2 * time.Millisecond)
+		if err := c.Put(ctx, item.key, Entry{StatusCode: 200, Body: []byte(item.body)}); err != nil {
+			t.Fatalf("put %s: %v", item.key, err)
+		}
+	}
+	if _, ok, _ := c.Lookup(ctx, "a"); ok {
+		t.Fatal("expected oldest sqlite entry evicted by max_total_bytes")
+	}
+	stats := c.Stats(ctx)
+	if stats.Entries != 2 || stats.TotalBytes != 7 || stats.MaxTotalBytes != 10 {
+		t.Fatalf("unexpected sqlite stats after byte eviction: %+v", stats)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := c.Put(ctx, "b", Entry{StatusCode: 200, Body: []byte("12345678")}); err != nil {
+		t.Fatalf("overwrite b: %v", err)
+	}
+	if _, ok, _ := c.Lookup(ctx, "c"); ok {
+		t.Fatal("expected c evicted after b grew")
+	}
+	if entry, ok, _ := c.Lookup(ctx, "b"); !ok || string(entry.Body) != "12345678" {
+		t.Fatalf("expected updated sqlite b retained: ok=%v entry=%+v", ok, entry)
+	}
+	if stats := c.Stats(ctx); stats.Entries != 1 || stats.TotalBytes != 8 {
+		t.Fatalf("unexpected sqlite stats after overwrite: %+v", stats)
+	}
+}
+
 func TestSQLiteCacheTTLAndDeleteExpired(t *testing.T) {
 	ctx := context.Background()
 	c := newTestCache(t, Options{
@@ -236,5 +361,125 @@ func TestPostgresCache(t *testing.T) {
 	}
 	if _, err := c.DeleteExpired(ctx, time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("postgres delete expired: %v", err)
+	}
+}
+
+func BenchmarkMemoryCacheLookupHit(b *testing.B) {
+	ctx := context.Background()
+	c, err := New(Options{
+		Backend:       "memory",
+		TTL:           time.Hour,
+		MaxEntries:    1000,
+		MaxEntryBytes: 1 << 20,
+		MaxTotalBytes: 64 << 20,
+	})
+	if err != nil {
+		b.Fatalf("new cache: %v", err)
+	}
+	defer c.Close()
+	if err := c.Put(ctx, "hot", Entry{StatusCode: 200, ContentType: "application/json", Body: bytes.Repeat([]byte("x"), 4096)}); err != nil {
+		b.Fatalf("put: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, ok, err := c.Lookup(ctx, "hot"); err != nil || !ok {
+				panic("lookup hit failed")
+			}
+		}
+	})
+}
+
+func BenchmarkMemoryCachePutEvicting(b *testing.B) {
+	ctx := context.Background()
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = "key-" + strconv.Itoa(i)
+	}
+	for _, bodySize := range []int{512, 4096} {
+		bodySize := bodySize
+		b.Run(strconv.Itoa(bodySize)+"B", func(b *testing.B) {
+			body := bytes.Repeat([]byte("x"), bodySize)
+			c, err := New(Options{
+				Backend:       "memory",
+				TTL:           time.Hour,
+				MaxEntries:    1000,
+				MaxEntryBytes: 1 << 20,
+				MaxTotalBytes: 1 << 20,
+			})
+			if err != nil {
+				b.Fatalf("new cache: %v", err)
+			}
+			defer c.Close()
+			// Fill the byte budget so every Put exercises eviction.
+			fill := (1 << 20) / bodySize
+			for i := 0; i < fill; i++ {
+				if err := c.Put(ctx, "pre-"+strconv.Itoa(i), Entry{StatusCode: 200, Body: body}); err != nil {
+					b.Fatalf("prefill: %v", err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := c.Put(ctx, keys[i&1023], Entry{StatusCode: 200, Body: body}); err != nil {
+					b.Fatalf("put: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSQLiteCacheLookupHit(b *testing.B) {
+	ctx := context.Background()
+	c, err := New(Options{
+		Backend:       "sqlite",
+		DSN:           filepath.Join(b.TempDir(), "cache.db"),
+		TTL:           time.Hour,
+		MaxEntries:    1000,
+		MaxEntryBytes: 1 << 20,
+		MaxTotalBytes: 64 << 20,
+	})
+	if err != nil {
+		b.Fatalf("new cache: %v", err)
+	}
+	defer c.Close()
+	if err := c.Put(ctx, "hot", Entry{StatusCode: 200, ContentType: "application/json", Body: bytes.Repeat([]byte("x"), 4096)}); err != nil {
+		b.Fatalf("put: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok, err := c.Lookup(ctx, "hot"); err != nil || !ok {
+			b.Fatalf("lookup failed: ok=%v err=%v", ok, err)
+		}
+	}
+}
+
+func BenchmarkSQLiteCachePut(b *testing.B) {
+	ctx := context.Background()
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = "key-" + strconv.Itoa(i)
+	}
+	body := bytes.Repeat([]byte("x"), 4096)
+	c, err := New(Options{
+		Backend:       "sqlite",
+		DSN:           filepath.Join(b.TempDir(), "cache.db"),
+		TTL:           time.Hour,
+		MaxEntries:    1000,
+		MaxEntryBytes: 1 << 20,
+		MaxTotalBytes: 64 << 20,
+	})
+	if err != nil {
+		b.Fatalf("new cache: %v", err)
+	}
+	defer c.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := c.Put(ctx, keys[i&1023], Entry{StatusCode: 200, ContentType: "application/json", Body: body}); err != nil {
+			b.Fatalf("put: %v", err)
+		}
 	}
 }

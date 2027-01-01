@@ -35,6 +35,7 @@ func (a *ResponsesToClaudeAdaptor) SetupRequestHeader(req *http.Header, info *Re
 	for k, v := range info.CustomHeaders {
 		req.Set(k, v)
 	}
+	applyPromptCacheBetaHeader(req, info)
 	return nil
 }
 

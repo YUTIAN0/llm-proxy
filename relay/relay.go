@@ -577,6 +577,9 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 			}
 		}
 	}
+	if info.UpstreamFormat == "claude" {
+		info.PromptCacheExtendedTTL = bytes.Contains(reqJSON, []byte(`"ttl":"1h"`))
+	}
 
 	upstreamURL, _ := adaptor.GetRequestURL(info)
 	if isDebugEnabled() {

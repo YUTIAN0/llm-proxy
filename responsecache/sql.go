@@ -199,7 +199,7 @@ const upsertResponseCacheSQL = `INSERT INTO response_cache
 		created_at_ms = excluded.created_at_ms,
 		expires_at_ms = excluded.expires_at_ms`
 
-func (s *sqlStore) Put(ctx context.Context, key string, entry Entry, maxEntries int) error {
+func (s *sqlStore) Put(ctx context.Context, key string, entry Entry, maxEntries, maxTotalBytes int) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -248,6 +248,46 @@ func (s *sqlStore) Put(ctx context.Context, key string, entry Entry, maxEntries 
 			}
 		}
 	}
+	if maxTotalBytes > 0 {
+		var totalBytes int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(LENGTH(body)), 0) FROM response_cache`).Scan(&totalBytes); err != nil {
+			return err
+		}
+		if totalBytes > int64(maxTotalBytes) {
+			type keySize struct {
+				key  string
+				size int64
+			}
+			rows, err := tx.QueryContext(ctx,
+				`SELECT cache_key, LENGTH(body) FROM response_cache ORDER BY created_at_ms ASC, cache_key ASC`)
+			if err != nil {
+				return err
+			}
+			var candidates []keySize
+			for rows.Next() {
+				var candidate keySize
+				if err := rows.Scan(&candidate.key, &candidate.size); err != nil {
+					rows.Close()
+					return err
+				}
+				candidates = append(candidates, candidate)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			for _, candidate := range candidates {
+				if totalBytes <= int64(maxTotalBytes) {
+					break
+				}
+				if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM response_cache WHERE cache_key = ?`), candidate.key); err != nil {
+					return err
+				}
+				totalBytes -= candidate.size
+			}
+		}
+	}
 	return tx.Commit()
 }
 
@@ -259,12 +299,15 @@ func (s *sqlStore) DeleteExpired(ctx context.Context, now time.Time) (int64, err
 	return res.RowsAffected()
 }
 
-func (s *sqlStore) Count(ctx context.Context, now time.Time) (int, error) {
+func (s *sqlStore) Count(ctx context.Context, now time.Time) (int, int64, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM response_cache WHERE expires_at_ms > ?`), now.UnixMilli()).Scan(&count); err != nil {
-		return 0, err
+	var totalBytes int64
+	if err := s.db.QueryRowContext(ctx,
+		s.q(`SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0) FROM response_cache WHERE expires_at_ms > ?`),
+		now.UnixMilli()).Scan(&count, &totalBytes); err != nil {
+		return 0, 0, err
 	}
-	return count, nil
+	return count, totalBytes, nil
 }
 
 func (s *sqlStore) Close() error {

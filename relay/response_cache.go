@@ -26,6 +26,7 @@ type responseCacheConfigKey struct {
 	TTL           time.Duration
 	MaxEntries    int
 	MaxEntryBytes int
+	MaxTotalBytes int
 	Backend       string
 	DSN           string
 }
@@ -52,6 +53,7 @@ func configureResponseCache(cfg *config.Config) {
 		TTL:           resolved.TTL,
 		MaxEntries:    resolved.MaxEntries,
 		MaxEntryBytes: resolved.MaxEntryBytes,
+		MaxTotalBytes: resolved.MaxTotalBytes,
 		Backend:       resolved.Backend,
 		DSN:           resolved.DSN,
 	}
@@ -75,6 +77,7 @@ func configureResponseCache(cfg *config.Config) {
 		TTL:           resolved.TTL,
 		MaxEntries:    resolved.MaxEntries,
 		MaxEntryBytes: resolved.MaxEntryBytes,
+		MaxTotalBytes: resolved.MaxTotalBytes,
 	})
 	if err != nil {
 		logger.Error("failed to initialize response cache; feature disabled",
@@ -83,9 +86,10 @@ func configureResponseCache(cfg *config.Config) {
 	}
 	responseCachePtr.Store(cache)
 	logger.Info("response cache initialized", logger.Fields{
-		"backend":     resolved.Backend,
-		"ttl":         resolved.TTL.String(),
-		"max_entries": resolved.MaxEntries,
+		"backend":         resolved.Backend,
+		"ttl":             resolved.TTL.String(),
+		"max_entries":     resolved.MaxEntries,
+		"max_total_bytes": resolved.MaxTotalBytes,
 	})
 }
 

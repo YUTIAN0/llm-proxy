@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,7 @@ import (
 	"github.com/llm-proxy/service"
 )
 
-func setupCacheRelay(t *testing.T, upstreamURL string, mutate func(*config.Config)) *config.Config {
+func setupCacheRelay(t testing.TB, upstreamURL string, mutate func(*config.Config)) *config.Config {
 	t.Helper()
 	cfg, err := config.Load("test_config.yaml")
 	if err != nil {
@@ -73,6 +74,7 @@ func TestResponseCacheHitMissIsolationAndAudit(t *testing.T) {
 			TTL:           "1m",
 			MaxEntries:    10,
 			MaxEntryBytes: 1 << 20,
+			MaxTotalBytes: 1 << 20,
 			Backend:       "memory",
 		}
 		cfg.Log.AuditFile = auditFile
@@ -146,7 +148,8 @@ func TestResponseCacheHitMissIsolationAndAudit(t *testing.T) {
 		t.Errorf("cache hit audit missing metadata: %+v", entries[1])
 	}
 	stats := ResponseCacheSnapshot(nil)
-	if !stats.Enabled || stats.Hits != 1 || stats.Misses != 3 || stats.Stores != 3 || stats.Entries != 3 {
+	if !stats.Enabled || stats.Hits != 1 || stats.Misses != 3 || stats.Stores != 3 || stats.Entries != 3 ||
+		stats.MaxTotalBytes != 1<<20 || stats.TotalBytes <= 0 {
 		t.Fatalf("unexpected response cache stats: %+v", stats)
 	}
 }
@@ -275,6 +278,7 @@ func TestResponseCacheSkipsErrorResponses(t *testing.T) {
 func TestPromptCacheInjectionIntegration(t *testing.T) {
 	var mu sync.Mutex
 	var lastBody map[string]any
+	var lastBeta string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if strings.HasSuffix(r.URL.Path, "/messages") {
@@ -282,6 +286,7 @@ func TestPromptCacheInjectionIntegration(t *testing.T) {
 			if json.Unmarshal(body, &parsed) == nil {
 				mu.Lock()
 				lastBody = parsed
+				lastBeta = r.Header.Get("Anthropic-Beta")
 				mu.Unlock()
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -321,9 +326,13 @@ func TestPromptCacheInjectionIntegration(t *testing.T) {
 
 	mu.Lock()
 	req := lastBody
+	beta := lastBeta
 	mu.Unlock()
 	if req == nil {
 		t.Fatal("upstream Claude /messages request body was not captured")
+	}
+	if !strings.Contains(beta, anthropicExtendedCacheTTLBeta) {
+		t.Fatalf("Anthropic-Beta header = %q, want it to contain %q", beta, anthropicExtendedCacheTTLBeta)
 	}
 	checkCC := func(label string, v any) {
 		t.Helper()
@@ -467,6 +476,60 @@ func TestApplyPromptCacheToJSON(t *testing.T) {
 	if err != nil || injected != 1 {
 		t.Fatalf("max_breakpoints=1: injected=%d err=%v", injected, err)
 	}
+
+	// An explicit cache_control on the selected anchor suppresses injection
+	// rather than creating an additional breakpoint at an earlier block.
+	anchored := []byte(`{
+		"system":[
+			{"type":"text","text":"earlier"},
+			{"type":"text","text":"last","cache_control":{"type":"ephemeral"}}
+		],
+		"messages":[
+			{"role":"user","content":[
+				{"type":"text","text":"earlier"},
+				{"type":"text","text":"last","cache_control":{"type":"ephemeral"}}
+			]}
+		]
+	}`)
+	out, injected, err = applyPromptCacheToJSON(anchored, config.PromptCacheConfig{Enabled: true, MaxBreakpoints: 4}.Resolved())
+	if err != nil || injected != 0 || string(out) != string(anchored) {
+		t.Fatalf("explicit anchors should suppress injection: injected=%d err=%v out=%s", injected, err, out)
+	}
+
+	// JSON Schema properties that happen to be named cache_control must not
+	// consume the breakpoint budget.
+	schemaNoise := map[string]any{
+		"tools": []any{map[string]any{
+			"name": "t",
+			"input_schema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cache_control": map[string]any{"type": "string"},
+				},
+			},
+		}},
+	}
+	if got := countCacheControlPoints(schemaNoise); got != 0 {
+		t.Fatalf("schema cache_control property counted as breakpoint: %d", got)
+	}
+
+	// The 1h TTL beta header is added and merged without duplicates.
+	h := http.Header{}
+	applyPromptCacheBetaHeader(&h, &RelayInfo{})
+	if h.Get("Anthropic-Beta") != "" {
+		t.Fatalf("beta header unexpectedly set: %q", h.Get("Anthropic-Beta"))
+	}
+	applyPromptCacheBetaHeader(&h, &RelayInfo{PromptCacheExtendedTTL: true})
+	if h.Get("Anthropic-Beta") != anthropicExtendedCacheTTLBeta {
+		t.Fatalf("beta header = %q", h.Get("Anthropic-Beta"))
+	}
+	h = http.Header{}
+	h.Set("Anthropic-Beta", "some-other-beta")
+	applyPromptCacheBetaHeader(&h, &RelayInfo{PromptCacheExtendedTTL: true})
+	applyPromptCacheBetaHeader(&h, &RelayInfo{PromptCacheExtendedTTL: true})
+	if got := h.Get("Anthropic-Beta"); got != "some-other-beta,"+anthropicExtendedCacheTTLBeta {
+		t.Fatalf("merged beta header = %q", got)
+	}
 }
 
 func TestResponseCachePassthroughEndpoints(t *testing.T) {
@@ -526,6 +589,129 @@ func TestResponseCachePassthroughEndpoints(t *testing.T) {
 		mu.Unlock()
 		if after-before != 1 {
 			t.Fatalf("%s upstream calls = %d, want 1", tc.path, after-before)
+		}
+	}
+}
+
+func benchmarkChatBody() string {
+	prompt := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 40)
+	return `{"model":"gpt-4o","messages":[{"role":"user","content":"` + prompt + `"}]}`
+}
+
+func BenchmarkRelayHTTPNoCache(b *testing.B) {
+	_ = logger.Init(logger.Config{Level: "error"})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-bench","object":"chat.completion","created":1,"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"benchmark response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`))
+	}))
+	defer upstream.Close()
+	setupCacheRelay(b, upstream.URL, func(cfg *config.Config) {
+		cfg.ResponseCache.Enabled = false
+	})
+	router := gin.New()
+	router.POST("/v1/*path", RelayHandler)
+	body := benchmarkChatBody()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w := postRelay(router, "/v1/chat/completions", body, nil)
+		if w.Code != http.StatusOK {
+			b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func BenchmarkResponseCacheHTTPHit(b *testing.B) {
+	_ = logger.Init(logger.Config{Level: "error"})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-bench","object":"chat.completion","created":1,"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"benchmark response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`))
+	}))
+	defer upstream.Close()
+	setupCacheRelay(b, upstream.URL, func(cfg *config.Config) {
+		cfg.ResponseCache = config.ResponseCacheConfig{
+			Enabled:       true,
+			TTL:           "5m",
+			MaxEntries:    1000,
+			MaxEntryBytes: 1 << 20,
+			MaxTotalBytes: 64 << 20,
+			Backend:       "memory",
+		}
+	})
+	router := gin.New()
+	router.POST("/v1/*path", RelayHandler)
+	body := benchmarkChatBody()
+	if w := postRelay(router, "/v1/chat/completions", body, nil); w.Code != http.StatusOK || w.Header().Get("X-Response-Cache") != "MISS" {
+		b.Fatalf("warmup miss failed: status=%d header=%q body=%s", w.Code, w.Header().Get("X-Response-Cache"), w.Body.String())
+	}
+	if w := postRelay(router, "/v1/chat/completions", body, nil); w.Code != http.StatusOK || w.Header().Get("X-Response-Cache") != "HIT" {
+		b.Fatalf("warmup hit failed: status=%d header=%q", w.Code, w.Header().Get("X-Response-Cache"))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w := postRelay(router, "/v1/chat/completions", body, nil)
+		if w.Code != http.StatusOK || w.Header().Get("X-Response-Cache") != "HIT" {
+			b.Fatalf("status=%d header=%q body=%s", w.Code, w.Header().Get("X-Response-Cache"), w.Body.String())
+		}
+	}
+}
+
+func BenchmarkResponseCacheHTTPMissUniqueBody(b *testing.B) {
+	_ = logger.Init(logger.Config{Level: "error"})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-bench","object":"chat.completion","created":1,"model":"stub","choices":[{"index":0,"message":{"role":"assistant","content":"benchmark response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`))
+	}))
+	defer upstream.Close()
+	setupCacheRelay(b, upstream.URL, func(cfg *config.Config) {
+		cfg.ResponseCache = config.ResponseCacheConfig{
+			Enabled:       true,
+			TTL:           "5m",
+			MaxEntries:    1000,
+			MaxEntryBytes: 1 << 20,
+			MaxTotalBytes: 64 << 20,
+			Backend:       "memory",
+		}
+	})
+	router := gin.New()
+	router.POST("/v1/*path", RelayHandler)
+	prefix := `{"model":"gpt-4o","messages":[{"role":"user","content":"bench-`
+	suffix := `"}]}`
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		body := prefix + strconv.Itoa(i) + suffix
+		w := postRelay(router, "/v1/chat/completions", body, nil)
+		if w.Code != http.StatusOK || w.Header().Get("X-Response-Cache") != "MISS" {
+			b.Fatalf("status=%d header=%q body=%s", w.Code, w.Header().Get("X-Response-Cache"), w.Body.String())
+		}
+	}
+}
+
+func BenchmarkApplyPromptCacheToJSON(b *testing.B) {
+	raw := []byte(`{
+		"model":"claude-3-5-sonnet-20241022",
+		"max_tokens":4096,
+		"system":[{"type":"text","text":"` + strings.Repeat("system prompt ", 100) + `"}],
+		"tools":[{"name":"lookup","description":"lookup data","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}],
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("user context ", 100) + `"}]},
+			{"role":"assistant","content":[{"type":"text","text":"ok"}]},
+			{"role":"user","content":"` + strings.Repeat("last question ", 20) + `"}
+		]
+	}`)
+	pc := config.PromptCacheConfig{Enabled: true, TTL: "1h", MaxBreakpoints: 4}.Resolved()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, injected, err := applyPromptCacheToJSON(raw, pc)
+		if err != nil || injected != 3 || len(out) == 0 {
+			b.Fatalf("injected=%d err=%v", injected, err)
 		}
 	}
 }

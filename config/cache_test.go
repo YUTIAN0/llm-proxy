@@ -10,7 +10,8 @@ func TestResponseCacheConfigResolvedAndValidate(t *testing.T) {
 	resolved := (ResponseCacheConfig{}).Resolved()
 	if resolved.Backend != "memory" || resolved.TTL != DefaultResponseCacheTTL ||
 		resolved.MaxEntries != DefaultResponseCacheMaxEntries ||
-		resolved.MaxEntryBytes != DefaultResponseCacheMaxEntryBytes {
+		resolved.MaxEntryBytes != DefaultResponseCacheMaxEntryBytes ||
+		resolved.MaxTotalBytes != DefaultResponseCacheMaxTotalBytes {
 		t.Fatalf("unexpected defaults: %+v", resolved)
 	}
 	custom := ResponseCacheConfig{
@@ -18,11 +19,13 @@ func TestResponseCacheConfigResolvedAndValidate(t *testing.T) {
 		TTL:           "30s",
 		MaxEntries:    5,
 		MaxEntryBytes: 1024,
+		MaxTotalBytes: 2048,
 		Backend:       " SQLite ",
 		DSN:           " /tmp/cache.db ",
 	}.Resolved()
 	if !custom.Enabled || custom.TTL != 30*time.Second || custom.MaxEntries != 5 ||
-		custom.MaxEntryBytes != 1024 || custom.Backend != "sqlite" || custom.DSN != "/tmp/cache.db" {
+		custom.MaxEntryBytes != 1024 || custom.MaxTotalBytes != 2048 ||
+		custom.Backend != "sqlite" || custom.DSN != "/tmp/cache.db" {
 		t.Fatalf("unexpected resolved config: %+v", custom)
 	}
 
@@ -40,12 +43,14 @@ func TestResponseCacheConfigResolvedAndValidate(t *testing.T) {
 	invalid := []ResponseCacheConfig{
 		{Backend: "redis"},
 		{Backend: "memory", DSN: "/tmp/a.db"},
+		{Backend: "", DSN: "/tmp/a.db"},
 		{Backend: "sqlite"},
 		{Backend: "postgres"},
 		{TTL: "not-a-duration"},
 		{TTL: "-1s"},
 		{MaxEntries: -1},
 		{MaxEntryBytes: -1},
+		{MaxTotalBytes: -1},
 	}
 	for _, cfg := range invalid {
 		if err := cfg.Validate(); err == nil {

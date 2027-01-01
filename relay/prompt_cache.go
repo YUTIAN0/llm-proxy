@@ -2,9 +2,33 @@ package relay
 
 import (
 	"encoding/json"
+	"net/http"
+	"strings"
 
 	"github.com/llm-proxy/config"
 )
+
+const anthropicExtendedCacheTTLBeta = "extended-cache-ttl-2025-04-11"
+
+// applyPromptCacheBetaHeader adds the Anthropic beta header required for
+// 1-hour prompt cache TTL requests, preserving any existing anthropic-beta
+// value.
+func applyPromptCacheBetaHeader(req *http.Header, info *RelayInfo) {
+	if req == nil || info == nil || !info.PromptCacheExtendedTTL {
+		return
+	}
+	existing := strings.TrimSpace(req.Get("Anthropic-Beta"))
+	if existing == "" {
+		req.Set("Anthropic-Beta", anthropicExtendedCacheTTLBeta)
+		return
+	}
+	for _, part := range strings.Split(existing, ",") {
+		if strings.TrimSpace(part) == anthropicExtendedCacheTTLBeta {
+			return
+		}
+	}
+	req.Set("Anthropic-Beta", existing+","+anthropicExtendedCacheTTLBeta)
+}
 
 func currentPromptCacheConfig() config.PromptCacheResolved {
 	cfg := currentConfig()
@@ -26,7 +50,7 @@ func countCacheControlPoints(v any) int {
 	switch x := v.(type) {
 	case map[string]any:
 		count := 0
-		if cc, ok := x["cache_control"]; ok && cc != nil {
+		if cc, ok := x["cache_control"].(map[string]any); ok && cc != nil && cc["type"] == "ephemeral" {
 			count++
 		}
 		for _, child := range x {
@@ -90,7 +114,7 @@ func applyPromptCacheToJSON(reqJSON []byte, pc config.PromptCacheResolved) ([]by
 				remaining--
 			}
 		case []any:
-			for i := len(system) - 1; i >= 0 && remaining > 0; i-- {
+			for i := len(system) - 1; i >= 0; i-- {
 				block, ok := system[i].(map[string]any)
 				if !ok {
 					continue
@@ -99,12 +123,11 @@ func applyPromptCacheToJSON(reqJSON []byte, pc config.PromptCacheResolved) ([]by
 				if blockType != "" && blockType != "text" {
 					continue
 				}
-				if cc, exists := block["cache_control"]; exists && cc != nil {
-					continue
+				if cc, exists := block["cache_control"]; !exists || cc == nil {
+					block["cache_control"] = newCC()
+					injected++
+					remaining--
 				}
-				block["cache_control"] = newCC()
-				injected++
-				remaining--
 				break
 			}
 		}
@@ -117,7 +140,7 @@ func applyPromptCacheToJSON(reqJSON []byte, pc config.PromptCacheResolved) ([]by
 				if !ok {
 					continue
 				}
-				before := injected
+				handled := false
 				switch content := msg["content"].(type) {
 				case string:
 					if content == "" {
@@ -130,8 +153,9 @@ func applyPromptCacheToJSON(reqJSON []byte, pc config.PromptCacheResolved) ([]by
 					}}
 					injected++
 					remaining--
+					handled = true
 				case []any:
-					for j := len(content) - 1; j >= 0 && remaining > 0; j-- {
+					for j := len(content) - 1; j >= 0; j-- {
 						block, ok := content[j].(map[string]any)
 						if !ok {
 							continue
@@ -142,16 +166,16 @@ func applyPromptCacheToJSON(reqJSON []byte, pc config.PromptCacheResolved) ([]by
 						default:
 							continue
 						}
-						if cc, exists := block["cache_control"]; exists && cc != nil {
-							continue
+						handled = true
+						if cc, exists := block["cache_control"]; !exists || cc == nil {
+							block["cache_control"] = newCC()
+							injected++
+							remaining--
 						}
-						block["cache_control"] = newCC()
-						injected++
-						remaining--
 						break
 					}
 				}
-				if injected > before {
+				if handled {
 					break
 				}
 			}

@@ -60,6 +60,7 @@ type RelayInfo struct {
 	Sensitive              *sensitive.Session
 	ResponseCache          string // "", "hit", "miss", or "bypass"
 	PromptCacheInjected    int
+	PromptCacheExtendedTTL bool
 	responseCacheKey       string
 }
 

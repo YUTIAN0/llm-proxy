@@ -13,6 +13,7 @@ type ResponseCacheConfig struct {
 	TTL           string `yaml:"ttl"`             // entry lifetime, default "5m"
 	MaxEntries    int    `yaml:"max_entries"`     // max cached responses, default 1000
 	MaxEntryBytes int    `yaml:"max_entry_bytes"` // max response body size to cache, default 4 MiB
+	MaxTotalBytes int    `yaml:"max_total_bytes"` // max total cached body bytes, default 64 MiB
 	Backend       string `yaml:"backend"`         // "memory" (default), "sqlite", or "postgres"
 	DSN           string `yaml:"dsn"`             // sqlite file path or postgres DSN
 }
@@ -21,6 +22,7 @@ const (
 	DefaultResponseCacheTTL           = 5 * time.Minute
 	DefaultResponseCacheMaxEntries    = 1000
 	DefaultResponseCacheMaxEntryBytes = 4 << 20
+	DefaultResponseCacheMaxTotalBytes = 64 << 20
 )
 
 // ResponseCacheResolved is ResponseCacheConfig with defaults applied.
@@ -29,6 +31,7 @@ type ResponseCacheResolved struct {
 	TTL           time.Duration
 	MaxEntries    int
 	MaxEntryBytes int
+	MaxTotalBytes int
 	Backend       string
 	DSN           string
 }
@@ -40,6 +43,7 @@ func (c ResponseCacheConfig) Resolved() ResponseCacheResolved {
 		TTL:           DefaultResponseCacheTTL,
 		MaxEntries:    c.MaxEntries,
 		MaxEntryBytes: c.MaxEntryBytes,
+		MaxTotalBytes: c.MaxTotalBytes,
 		Backend:       strings.ToLower(strings.TrimSpace(c.Backend)),
 		DSN:           strings.TrimSpace(c.DSN),
 	}
@@ -52,6 +56,9 @@ func (c ResponseCacheConfig) Resolved() ResponseCacheResolved {
 	if r.MaxEntryBytes <= 0 {
 		r.MaxEntryBytes = DefaultResponseCacheMaxEntryBytes
 	}
+	if r.MaxTotalBytes <= 0 {
+		r.MaxTotalBytes = DefaultResponseCacheMaxTotalBytes
+	}
 	if c.TTL != "" {
 		if d, err := time.ParseDuration(c.TTL); err == nil && d > 0 {
 			r.TTL = d
@@ -62,18 +69,21 @@ func (c ResponseCacheConfig) Resolved() ResponseCacheResolved {
 
 // Validate checks response cache configuration values.
 func (c *ResponseCacheConfig) Validate() error {
-	switch strings.ToLower(strings.TrimSpace(c.Backend)) {
-	case "", "memory", "sqlite", "postgres":
+	backend := strings.ToLower(strings.TrimSpace(c.Backend))
+	if backend == "" {
+		backend = "memory"
+	}
+	switch backend {
+	case "memory", "sqlite", "postgres":
 	default:
 		return fmt.Errorf("response_cache.backend %q is not supported (use memory, sqlite, or postgres)", c.Backend)
 	}
-	if strings.TrimSpace(c.DSN) != "" && strings.EqualFold(strings.TrimSpace(c.Backend), "memory") {
+	dsn := strings.TrimSpace(c.DSN)
+	if dsn != "" && backend == "memory" {
 		return fmt.Errorf("response_cache.dsn is not used with memory backend")
 	}
-	if strings.EqualFold(strings.TrimSpace(c.Backend), "sqlite") || strings.EqualFold(strings.TrimSpace(c.Backend), "postgres") {
-		if strings.TrimSpace(c.DSN) == "" {
-			return fmt.Errorf("response_cache.dsn is required when response_cache.backend is %q", strings.TrimSpace(c.Backend))
-		}
+	if (backend == "sqlite" || backend == "postgres") && dsn == "" {
+		return fmt.Errorf("response_cache.dsn is required when response_cache.backend is %q", backend)
 	}
 	if c.TTL != "" {
 		d, err := time.ParseDuration(c.TTL)
@@ -89,6 +99,9 @@ func (c *ResponseCacheConfig) Validate() error {
 	}
 	if c.MaxEntryBytes < 0 {
 		return fmt.Errorf("response_cache.max_entry_bytes must not be negative")
+	}
+	if c.MaxTotalBytes < 0 {
+		return fmt.Errorf("response_cache.max_total_bytes must not be negative")
 	}
 	return nil
 }

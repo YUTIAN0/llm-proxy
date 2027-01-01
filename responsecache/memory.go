@@ -7,8 +7,9 @@ import (
 )
 
 type memoryStore struct {
-	mu      sync.Mutex
-	entries map[string]Entry
+	mu         sync.Mutex
+	entries    map[string]Entry
+	totalBytes int64
 }
 
 func newMemoryStore() *memoryStore {
@@ -20,6 +21,16 @@ func copyEntry(e Entry) Entry {
 	return e
 }
 
+func (m *memoryStore) deleteLocked(key string) {
+	if entry, ok := m.entries[key]; ok {
+		m.totalBytes -= int64(len(entry.Body))
+		if m.totalBytes < 0 {
+			m.totalBytes = 0
+		}
+		delete(m.entries, key)
+	}
+}
+
 func (m *memoryStore) Get(_ context.Context, key string, now time.Time) (*Entry, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -28,36 +39,47 @@ func (m *memoryStore) Get(_ context.Context, key string, now time.Time) (*Entry,
 		return nil, false, nil
 	}
 	if !entry.ExpiresAt.After(now) {
-		delete(m.entries, key)
+		m.deleteLocked(key)
 		return nil, false, nil
 	}
 	copied := copyEntry(entry)
 	return &copied, true, nil
 }
 
-func (m *memoryStore) Put(_ context.Context, key string, entry Entry, maxEntries int) error {
+func (m *memoryStore) Put(_ context.Context, key string, entry Entry, maxEntries, maxTotalBytes int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
 	for k, e := range m.entries {
 		if !e.ExpiresAt.After(now) {
-			delete(m.entries, k)
+			m.deleteLocked(k)
 		}
 	}
-	if _, exists := m.entries[key]; !exists && maxEntries > 0 && len(m.entries) >= maxEntries {
+	if _, exists := m.entries[key]; exists {
+		m.deleteLocked(key)
+	}
+	m.entries[key] = copyEntry(entry)
+	m.totalBytes += int64(len(entry.Body))
+
+	evictOldest := func() {
 		oldestKey := ""
-		var oldest time.Time
+		var oldest Entry
 		for k, e := range m.entries {
-			if oldestKey == "" || e.CreatedAt.Before(oldest) || (e.CreatedAt.Equal(oldest) && k < oldestKey) {
+			if oldestKey == "" || e.CreatedAt.Before(oldest.CreatedAt) || (e.CreatedAt.Equal(oldest.CreatedAt) && k < oldestKey) {
 				oldestKey = k
-				oldest = e.CreatedAt
+				oldest = e
 			}
 		}
 		if oldestKey != "" {
-			delete(m.entries, oldestKey)
+			m.deleteLocked(oldestKey)
 		}
 	}
-	m.entries[key] = copyEntry(entry)
+	for maxEntries > 0 && len(m.entries) > maxEntries {
+		evictOldest()
+	}
+	for maxTotalBytes > 0 && m.totalBytes > int64(maxTotalBytes) && len(m.entries) > 0 {
+		evictOldest()
+	}
 	return nil
 }
 
@@ -67,27 +89,28 @@ func (m *memoryStore) DeleteExpired(_ context.Context, now time.Time) (int64, er
 	var removed int64
 	for k, e := range m.entries {
 		if !e.ExpiresAt.After(now) {
-			delete(m.entries, k)
+			m.deleteLocked(k)
 			removed++
 		}
 	}
 	return removed, nil
 }
 
-func (m *memoryStore) Count(_ context.Context, now time.Time) (int, error) {
+func (m *memoryStore) Count(_ context.Context, now time.Time) (int, int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k, e := range m.entries {
 		if !e.ExpiresAt.After(now) {
-			delete(m.entries, k)
+			m.deleteLocked(k)
 		}
 	}
-	return len(m.entries), nil
+	return len(m.entries), m.totalBytes, nil
 }
 
 func (m *memoryStore) Close() error {
 	m.mu.Lock()
 	m.entries = make(map[string]Entry)
+	m.totalBytes = 0
 	m.mu.Unlock()
 	return nil
 }

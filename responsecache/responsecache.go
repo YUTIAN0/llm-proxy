@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// DefaultMaxTotalBytes is the default total cached response body budget.
+const DefaultMaxTotalBytes = 64 << 20
+
 // Entry is one cached response payload plus the metadata needed to replay it.
 type Entry struct {
 	StatusCode     int
@@ -32,7 +35,9 @@ type Stats struct {
 	TTLSeconds    float64 `json:"ttl_seconds"`
 	MaxEntries    int     `json:"max_entries"`
 	MaxEntryBytes int     `json:"max_entry_bytes"`
+	MaxTotalBytes int     `json:"max_total_bytes"`
 	Entries       int     `json:"entries"`
+	TotalBytes    int64   `json:"total_bytes"`
 	Hits          int64   `json:"hits"`
 	Misses        int64   `json:"misses"`
 	Stores        int64   `json:"stores"`
@@ -48,13 +53,14 @@ type Options struct {
 	TTL           time.Duration
 	MaxEntries    int
 	MaxEntryBytes int
+	MaxTotalBytes int
 }
 
 type store interface {
 	Get(ctx context.Context, key string, now time.Time) (*Entry, bool, error)
-	Put(ctx context.Context, key string, entry Entry, maxEntries int) error
+	Put(ctx context.Context, key string, entry Entry, maxEntries, maxTotalBytes int) error
 	DeleteExpired(ctx context.Context, now time.Time) (int64, error)
-	Count(ctx context.Context, now time.Time) (int, error)
+	Count(ctx context.Context, now time.Time) (int, int64, error)
 	Close() error
 }
 
@@ -65,6 +71,7 @@ type Cache struct {
 	ttl           time.Duration
 	maxEntries    int
 	maxEntryBytes int
+	maxTotalBytes int
 
 	hits    atomic.Int64
 	misses  atomic.Int64
@@ -91,6 +98,12 @@ func New(opts Options) (*Cache, error) {
 	if opts.MaxEntryBytes <= 0 {
 		return nil, fmt.Errorf("response cache max_entry_bytes must be positive")
 	}
+	if opts.MaxTotalBytes < 0 {
+		return nil, fmt.Errorf("response cache max_total_bytes must not be negative")
+	}
+	if opts.MaxTotalBytes == 0 {
+		opts.MaxTotalBytes = DefaultMaxTotalBytes
+	}
 	var st store
 	var err error
 	switch backend {
@@ -110,6 +123,7 @@ func New(opts Options) (*Cache, error) {
 		ttl:           opts.TTL,
 		maxEntries:    opts.MaxEntries,
 		maxEntryBytes: opts.MaxEntryBytes,
+		maxTotalBytes: opts.MaxTotalBytes,
 	}, nil
 }
 
@@ -137,6 +151,14 @@ func (c *Cache) MaxEntryBytes() int {
 	return c.maxEntryBytes
 }
 
+// MaxTotalBytes returns the total cached response body budget.
+func (c *Cache) MaxTotalBytes() int {
+	if c == nil {
+		return 0
+	}
+	return c.maxTotalBytes
+}
+
 // Lookup returns a cached entry if present and unexpired.
 func (c *Cache) Lookup(ctx context.Context, key string) (*Entry, bool, error) {
 	if c == nil || key == "" {
@@ -159,7 +181,8 @@ func (c *Cache) Lookup(ctx context.Context, key string) (*Entry, bool, error) {
 }
 
 // Put stores a response body under key for the configured TTL. Entries larger
-// than MaxEntryBytes are skipped.
+// than MaxEntryBytes or MaxTotalBytes are skipped, and older entries are
+// evicted until the total cached body size fits within MaxTotalBytes.
 func (c *Cache) Put(ctx context.Context, key string, entry Entry) error {
 	if c == nil || key == "" {
 		return nil
@@ -167,7 +190,7 @@ func (c *Cache) Put(ctx context.Context, key string, entry Entry) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(entry.Body) == 0 || len(entry.Body) > c.maxEntryBytes {
+	if len(entry.Body) == 0 || len(entry.Body) > c.maxEntryBytes || len(entry.Body) > c.maxTotalBytes {
 		c.skipped.Add(1)
 		return nil
 	}
@@ -175,7 +198,7 @@ func (c *Cache) Put(ctx context.Context, key string, entry Entry) error {
 	entry.CreatedAt = now
 	entry.ExpiresAt = now.Add(c.ttl)
 	entry.Body = append([]byte(nil), entry.Body...)
-	if err := c.store.Put(ctx, key, entry, c.maxEntries); err != nil {
+	if err := c.store.Put(ctx, key, entry, c.maxEntries, c.maxTotalBytes); err != nil {
 		c.errors.Add(1)
 		return err
 	}
@@ -211,10 +234,11 @@ func (c *Cache) Stats(ctx context.Context) Stats {
 	if total := hits + misses; total > 0 {
 		hitRate = float64(hits) / float64(total)
 	}
-	entries, err := c.store.Count(ctx, time.Now())
+	entries, totalBytes, err := c.store.Count(ctx, time.Now())
 	if err != nil {
 		c.errors.Add(1)
 		entries = 0
+		totalBytes = 0
 	}
 	return Stats{
 		Enabled:       true,
@@ -223,7 +247,9 @@ func (c *Cache) Stats(ctx context.Context) Stats {
 		TTLSeconds:    c.ttl.Seconds(),
 		MaxEntries:    c.maxEntries,
 		MaxEntryBytes: c.maxEntryBytes,
+		MaxTotalBytes: c.maxTotalBytes,
 		Entries:       entries,
+		TotalBytes:    totalBytes,
 		Hits:          hits,
 		Misses:        misses,
 		Stores:        c.stores.Load(),
