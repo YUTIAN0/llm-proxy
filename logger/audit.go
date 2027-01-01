@@ -114,15 +114,18 @@ func WriteAudit(entry AuditEntry, auditFile string) error {
 }
 
 func appendAuditFile(auditFile string, b []byte) error {
+	if v, ok := auditWriters.Load(auditFile); ok {
+		_, err := v.(*Rotator).Write(b)
+		return err
+	}
 	auditMu.Lock()
-	defer auditMu.Unlock()
-
 	var rotator *Rotator
 	if v, ok := auditWriters.Load(auditFile); ok {
 		rotator = v.(*Rotator)
 	} else {
 		r, err := NewRotator(auditFile, 100*1024*1024, 3)
 		if err != nil {
+			auditMu.Unlock()
 			return err
 		}
 		actual, loaded := auditWriters.LoadOrStore(auditFile, r)
@@ -133,6 +136,7 @@ func appendAuditFile(auditFile string, b []byte) error {
 			rotator = r
 		}
 	}
+	auditMu.Unlock()
 	_, err := rotator.Write(b)
 	return err
 }

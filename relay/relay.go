@@ -27,16 +27,57 @@ import (
 
 var configPtr atomic.Pointer[config.Config]
 
+type relayRuntime struct {
+	timeout     time.Duration
+	retryPolicy retryPolicy
+	promptCache config.PromptCacheResolved
+	auditFile   string
+}
+
+var runtimeConfigPtr atomic.Pointer[relayRuntime]
+
 // SetConfig atomically replaces the active configuration. Safe to call from
 // the hot-reload loop while requests are in flight.
 func SetConfig(cfg *config.Config) {
 	configPtr.Store(cfg)
 	sensitiveEnginePtr.Store(compileSensitiveEngine(cfg))
+	runtimeConfigPtr.Store(buildRelayRuntime(cfg))
 	configureResponseCache(cfg)
+}
+
+func buildRelayRuntime(cfg *config.Config) *relayRuntime {
+	if cfg == nil {
+		return &relayRuntime{promptCache: (config.PromptCacheConfig{}).Resolved()}
+	}
+	rt := &relayRuntime{
+		retryPolicy: retryPolicyFromConfig(cfg),
+		promptCache: cfg.PromptCache.Resolved(),
+		auditFile:   cfg.Log.AuditFile,
+	}
+	if cfg.Server.Timeout != "" {
+		if d, err := time.ParseDuration(cfg.Server.Timeout); err == nil {
+			rt.timeout = d
+		}
+	}
+	return rt
+}
+
+func currentRuntime() *relayRuntime {
+	return runtimeConfigPtr.Load()
 }
 
 func currentConfig() *config.Config {
 	return configPtr.Load()
+}
+
+func currentAuditFile() string {
+	if rt := currentRuntime(); rt != nil {
+		return rt.auditFile
+	}
+	if cfg := currentConfig(); cfg != nil {
+		return cfg.Log.AuditFile
+	}
+	return ""
 }
 
 // generateRequestID creates a random hex ID for request tracing
@@ -49,6 +90,9 @@ func generateRequestID() string {
 // getRequestTimeout returns the configured upstream request timeout.
 // Returns 0 (no timeout) if not configured or set to "0".
 func getRequestTimeout() time.Duration {
+	if rt := currentRuntime(); rt != nil {
+		return rt.timeout
+	}
 	cfg := currentConfig()
 	if cfg == nil || cfg.Server.Timeout == "" {
 		return 0
@@ -146,10 +190,19 @@ func RelayHandler(c *gin.Context) {
 		}
 	}
 
-	var bodyMap map[string]any
-	if json.Unmarshal(body, &bodyMap) == nil && bodyMap != nil {
-		if s, ok := bodyMap["stream"].(bool); ok && s {
+	var bodyProbe struct {
+		Model  json.RawMessage `json:"model"`
+		Stream json.RawMessage `json:"stream"`
+	}
+	var bodyModel string
+	if json.Unmarshal(body, &bodyProbe) == nil {
+		var stream bool
+		if json.Unmarshal(bodyProbe.Stream, &stream) == nil && stream {
 			info.IsStream = true
+		}
+		var model string
+		if json.Unmarshal(bodyProbe.Model, &model) == nil {
+			bodyModel = model
 		}
 	}
 
@@ -166,13 +219,6 @@ func RelayHandler(c *gin.Context) {
 
 	clientAPIKey := extractClientAPIKey(c)
 	info.ClientAPIKey = clientAPIKey
-
-	var bodyModel string
-	if bodyMap != nil {
-		if m, ok := bodyMap["model"].(string); ok {
-			bodyModel = m
-		}
-	}
 
 	// For Gemini CLI, extract model from URL path (/v1beta/models/{model}:generateContent)
 	if strings.Contains(path, "/models/") && (strings.Contains(path, ":generateContent") || strings.Contains(path, ":streamGenerateContent")) {
@@ -191,7 +237,8 @@ func RelayHandler(c *gin.Context) {
 	if baseModel, thinkingLevel := parseModelThinkingSuffix(bodyModel); thinkingLevel != "" {
 		info.ThinkingLevel = thinkingLevel
 		bodyModel = baseModel
-		if bodyMap != nil {
+		var bodyMap map[string]any
+		if json.Unmarshal(body, &bodyMap) == nil && bodyMap != nil {
 			bodyMap["model"] = baseModel
 			if b, err := json.Marshal(bodyMap); err == nil {
 				body = b
@@ -333,7 +380,7 @@ func RelayHandler(c *gin.Context) {
 	if maxAttempts > len(candidates) {
 		maxAttempts = len(candidates)
 	}
-	policy := retryPolicyFromConfig(cfg)
+	policy := currentRetryPolicy()
 
 	var lastErr error
 	allBusy := true
@@ -347,7 +394,7 @@ func RelayHandler(c *gin.Context) {
 		// accounting for the next channel.
 		info.LastUpstreamStatusCode = 0
 		resetTokenUsage(&info.TokenUsage)
-		info.PreCountTokens = 0
+		info.ResetPreCount()
 		info.FirstTokenTime = time.Time{}
 		info.FirstTokenRecorded = false
 		info.FirstTokenLatency = 0
@@ -541,12 +588,14 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		return err
 	}
 
-	// Pre-count input tokens using tiktoken
+	// Defer tiktoken pre-counting until upstream usage is known to be missing.
 	switch req := convertedReq.(type) {
 	case *dto.OpenAIChatRequest:
-		info.PreCountTokens = service.CountRequestTokens(req)
+		info.SetPreCountProvider(func() int { return service.CountRequestTokens(req) })
 	case map[string]any:
-		info.PreCountTokens = service.CountRequestMapTokens(req)
+		info.SetPreCountProvider(func() int { return service.CountRequestMapTokens(req) })
+	default:
+		info.ResetPreCount()
 	}
 
 	reqJSON, err := json.Marshal(convertedReq)
@@ -679,7 +728,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 
 	if raw, ok := result.(json.RawMessage); ok {
 		if info.InputTokens == 0 {
-			info.InputTokens = info.PreCountTokens
+			info.InputTokens = info.EnsurePreCountTokens()
 		}
 		storeResponseCache(c, info, httpResp.StatusCode, "application/json", raw)
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
@@ -694,10 +743,16 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 
 	// Fallback to pre-counted tokens if upstream didn't return usage
 	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
+		info.InputTokens = info.EnsurePreCountTokens()
 	}
-	if cacheBody, err := json.Marshal(result); err == nil {
-		storeResponseCache(c, info, httpResp.StatusCode, "application/json", cacheBody)
+	if responseCacheWritable(info) {
+		if cacheBody, err := json.Marshal(result); err == nil {
+			storeResponseCache(c, info, httpResp.StatusCode, "application/json", cacheBody)
+			logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
+			recordChannelStats(info, info.OriginModel)
+			c.Data(httpResp.StatusCode, "application/json; charset=utf-8", cacheBody)
+			return nil
+		}
 	}
 
 	logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)

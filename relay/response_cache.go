@@ -6,11 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/llm-proxy/channel"
@@ -198,24 +199,312 @@ func strconvInt(n int) string {
 }
 
 func canonicalCacheBody(body []byte) []byte {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return body
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	p := jsonCanonicalizer{src: body}
+	p.skipWS()
+	var buf bytes.Buffer
+	buf.Grow(len(body))
+	if !p.writeValue(&buf, 0) {
 		return body
 	}
-	switch v.(type) {
-	case map[string]any, []any:
-		b, err := json.Marshal(v)
-		if err == nil {
-			return b
+	p.skipWS()
+	if p.pos != len(body) {
+		return body
+	}
+	return buf.Bytes()
+}
+
+// jsonCanonicalizer writes a deterministic, compact JSON representation with
+// sorted object keys directly from the input bytes. It behaves like decoding
+// with json.Decoder.UseNumber and re-encoding with json.Marshal, without
+// building the intermediate map/slice tree.
+type jsonCanonicalizer struct {
+	src []byte
+	pos int
+}
+
+const jsonCanonicalMaxDepth = 10000
+
+func (p *jsonCanonicalizer) skipWS() {
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\n', '\r', '\t':
+			p.pos++
+		default:
+			return
 		}
 	}
-	return body
+}
+
+func (p *jsonCanonicalizer) writeValue(buf *bytes.Buffer, depth int) bool {
+	if depth > jsonCanonicalMaxDepth {
+		return false
+	}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return false
+	}
+	switch c := p.src[p.pos]; {
+	case c == '{':
+		return p.writeObject(buf, depth)
+	case c == '[':
+		return p.writeArray(buf, depth)
+	case c == '"':
+		return p.writeString(buf)
+	case c == 't':
+		if bytes.HasPrefix(p.src[p.pos:], []byte("true")) {
+			buf.WriteString("true")
+			p.pos += 4
+			return true
+		}
+		return false
+	case c == 'f':
+		if bytes.HasPrefix(p.src[p.pos:], []byte("false")) {
+			buf.WriteString("false")
+			p.pos += 5
+			return true
+		}
+		return false
+	case c == 'n':
+		if bytes.HasPrefix(p.src[p.pos:], []byte("null")) {
+			buf.WriteString("null")
+			p.pos += 4
+			return true
+		}
+		return false
+	case c == '-' || (c >= '0' && c <= '9'):
+		return p.writeNumber(buf)
+	default:
+		return false
+	}
+}
+
+func (p *jsonCanonicalizer) writeObject(buf *bytes.Buffer, depth int) bool {
+	p.pos++ // '{'
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == '}' {
+		p.pos++
+		buf.WriteString("{}")
+		return true
+	}
+	pairs := make(map[string][]byte, 8)
+	for {
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+			return false
+		}
+		keyRaw, ok := p.scanString()
+		if !ok {
+			return false
+		}
+		var key string
+		if err := json.Unmarshal(keyRaw, &key); err != nil {
+			return false
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+			return false
+		}
+		p.pos++
+		p.skipWS()
+		var valBuf bytes.Buffer
+		if !p.writeValue(&valBuf, depth+1) {
+			return false
+		}
+		pairs[key] = append([]byte(nil), valBuf.Bytes()...)
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return false
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.src[p.pos] == '}' {
+			p.pos++
+			break
+		}
+		return false
+	}
+	keys := make([]string, 0, len(pairs))
+	for k := range pairs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	buf.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyJSON, err := json.Marshal(k)
+		if err != nil {
+			return false
+		}
+		buf.Write(keyJSON)
+		buf.WriteByte(':')
+		buf.Write(pairs[k])
+	}
+	buf.WriteByte('}')
+	return true
+}
+
+func (p *jsonCanonicalizer) writeArray(buf *bytes.Buffer, depth int) bool {
+	p.pos++ // '['
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == ']' {
+		p.pos++
+		buf.WriteString("[]")
+		return true
+	}
+	buf.WriteByte('[')
+	first := true
+	for {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		if !p.writeValue(buf, depth+1) {
+			return false
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return false
+		}
+		switch p.src[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			buf.WriteByte(']')
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func (p *jsonCanonicalizer) scanString() ([]byte, bool) {
+	start := p.pos
+	if start >= len(p.src) || p.src[start] != '"' {
+		return nil, false
+	}
+	i := start + 1
+	for i < len(p.src) {
+		c := p.src[i]
+		if c == '"' {
+			p.pos = i + 1
+			return p.src[start:p.pos], true
+		}
+		if c == '\\' {
+			i++
+			if i >= len(p.src) {
+				return nil, false
+			}
+			switch p.src[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(p.src) {
+					return nil, false
+				}
+				for j := 1; j <= 4; j++ {
+					if !isHexDigit(p.src[i+j]) {
+						return nil, false
+					}
+				}
+				i += 5
+			default:
+				return nil, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return nil, false
+		}
+		i++
+	}
+	return nil, false
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func (p *jsonCanonicalizer) writeString(buf *bytes.Buffer) bool {
+	raw, ok := p.scanString()
+	if !ok {
+		return false
+	}
+	content := raw[1 : len(raw)-1]
+	needsEscape := false
+	for _, c := range content {
+		if c == '\\' || c < 0x20 || c == '<' || c == '>' || c == '&' {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape && utf8.Valid(content) &&
+		!bytes.Contains(content, []byte(" ")) && !bytes.Contains(content, []byte(" ")) {
+		buf.Write(raw)
+		return true
+	}
+	var decoded string
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return false
+	}
+	encoded, err := json.Marshal(decoded)
+	if err != nil {
+		return false
+	}
+	buf.Write(encoded)
+	return true
+}
+
+func (p *jsonCanonicalizer) writeNumber(buf *bytes.Buffer) bool {
+	start := p.pos
+	if p.src[p.pos] == '-' {
+		p.pos++
+		if p.pos >= len(p.src) {
+			return false
+		}
+	}
+	if p.src[p.pos] == '0' {
+		p.pos++
+	} else if p.src[p.pos] >= '1' && p.src[p.pos] <= '9' {
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+		}
+	} else {
+		return false
+	}
+	if p.pos < len(p.src) && p.src[p.pos] == '.' {
+		p.pos++
+		digits := p.pos
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+		}
+		if p.pos == digits {
+			return false
+		}
+	}
+	if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+		p.pos++
+		if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+			p.pos++
+		}
+		digits := p.pos
+		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+			p.pos++
+		}
+		if p.pos == digits {
+			return false
+		}
+	}
+	buf.Write(p.src[start:p.pos])
+	return true
 }
 
 func lookupResponseCache(c *gin.Context, info *RelayInfo) bool {
@@ -259,6 +548,13 @@ func lookupResponseCache(c *gin.Context, info *RelayInfo) bool {
 	recordChannelStats(info, info.OriginModel)
 	logRelayResponse(info, nil, entry.StatusCode, time.Since(info.StartTime), nil)
 	return true
+}
+
+// responseCacheWritable reports whether the current request can store a
+// response. Callers use it to avoid serializing a response twice when caching
+// is inactive.
+func responseCacheWritable(info *RelayInfo) bool {
+	return info != nil && info.responseCacheKey != "" && !info.IsStream && responseCachePtr.Load() != nil
 }
 
 func storeResponseCache(c *gin.Context, info *RelayInfo, statusCode int, contentType string, body []byte) {

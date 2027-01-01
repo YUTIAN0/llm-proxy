@@ -204,11 +204,15 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		if r, ok := result.(map[string]any); ok {
 			applyUsageFromResponseMap(&info.TokenUsage, r)
 		}
-		cacheBody := bodyBytes
-		if marshaled, marshalErr := json.Marshal(result); marshalErr == nil {
-			cacheBody = marshaled
+		if responseCacheWritable(info) {
+			if marshaled, marshalErr := json.Marshal(result); marshalErr == nil {
+				storeResponseCache(c, info, httpResp.StatusCode, contentType, marshaled)
+				recordChannelStats(info, info.OriginModel)
+				c.Data(httpResp.StatusCode, "application/json; charset=utf-8", marshaled)
+				logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(info.StartTime), nil)
+				return nil
+			}
 		}
-		storeResponseCache(c, info, httpResp.StatusCode, contentType, cacheBody)
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, result)
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(info.StartTime), nil)
@@ -358,8 +362,14 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	if err != nil {
 		return err
 	}
-	if cacheBody, err := json.Marshal(result); err == nil {
-		storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
+	if responseCacheWritable(info) {
+		if cacheBody, err := json.Marshal(result); err == nil {
+			storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
+			recordChannelStats(info, info.OriginModel)
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cacheBody)
+			logRelayResponse(info, adaptor, info.LastUpstreamStatusCode, time.Since(info.StartTime), nil)
+			return nil
+		}
 	}
 	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, result)
@@ -480,8 +490,14 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	// Extract usage
 	applyResponsesUsage(&info.TokenUsage, compactResp.Usage)
 
-	if cacheBody, err := json.Marshal(compactResp); err == nil {
-		storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
+	if responseCacheWritable(info) {
+		if cacheBody, err := json.Marshal(compactResp); err == nil {
+			storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
+			recordChannelStats(info, info.OriginModel)
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cacheBody)
+			logRelayResponse(info, &ResponsesCompactAdaptor{}, http.StatusOK, time.Since(info.StartTime), nil)
+			return nil
+		}
 	}
 	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, compactResp)

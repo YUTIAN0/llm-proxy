@@ -7,10 +7,15 @@ import (
 
 var restoreTokenRegexp = regexp.MustCompile(`\[REDACTED_[A-Z][A-Z0-9_]*_\d+\]`)
 
+var (
+	keyNormReplacer   = strings.NewReplacer("_", "", "-", "", " ", "")
+	opaqueKeyReplacer = strings.NewReplacer("_", "", "-", "")
+)
+
 // sensitiveKeyType classifies JSON keys that conventionally hold credentials.
 func sensitiveKeyType(key string) (EntityType, bool) {
 	norm := strings.ToLower(strings.TrimSpace(key))
-	norm = strings.NewReplacer("_", "", "-", "", " ", "").Replace(norm)
+	norm = keyNormReplacer.Replace(norm)
 	if norm == "" {
 		return "", false
 	}

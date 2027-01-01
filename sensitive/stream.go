@@ -109,18 +109,24 @@ type eventCtx struct {
 	prefix   []string
 	usedKeys map[string]bool
 	flushNow bool
+	changed  bool
 }
 
 func (s *sseStream) Feed(data []byte) []byte {
 	s.buf = append(s.buf, data...)
 	var out []byte
+	consumed := 0
 	for {
-		block, sepLen := nextSSEBlock(s.buf)
+		block, sepLen := nextSSEBlock(s.buf[consumed:])
 		if sepLen == 0 {
 			break
 		}
 		out = append(out, s.processEvent(block)...)
-		s.buf = append([]byte(nil), s.buf[sepLen:]...)
+		consumed += sepLen
+	}
+	if consumed > 0 {
+		n := copy(s.buf, s.buf[consumed:])
+		s.buf = s.buf[:n]
 	}
 	return out
 }
@@ -194,7 +200,6 @@ func (s *sseStream) processEvent(block []byte) []byte {
 		processed := s.session.ProcessResponseText(data)
 		return []byte(renderSSEBlock(prefix, processed))
 	}
-	tmpl, _ := cloneJSONValue(root).(map[string]any)
 	typ, _ := root["type"].(string)
 	terminal := typ == "message_stop" || typ == "response.completed" || typ == "response.failed" ||
 		typ == "response.incomplete" || typ == "response.done"
@@ -206,7 +211,7 @@ func (s *sseStream) processEvent(block []byte) []byte {
 	ctx := &eventCtx{
 		typ:      typ,
 		root:     root,
-		template: tmpl,
+		template: root,
 		prefix:   prefix,
 		usedKeys: make(map[string]bool),
 		flushNow: flushAll,
@@ -233,9 +238,11 @@ func (s *sseStream) processEvent(block []byte) []byte {
 		}
 		s.activeKeys = ctx.usedKeys
 	}
-	encoded, err := marshalJSONNoEscape(root)
-	if err != nil {
-		encoded = []byte(data)
+	encoded := []byte(data)
+	if ctx.changed {
+		if marshaled, err := marshalJSONNoEscape(root); err == nil {
+			encoded = marshaled
+		}
 	}
 	rendered := renderSSEBlock(prefix, string(encoded))
 	if terminal {
@@ -296,20 +303,20 @@ func renderSSEBlock(prefix []string, payload string) string {
 func (s *sseStream) rewriteValue(v any, key string, path []any, ctx *eventCtx) any {
 	switch x := v.(type) {
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			child := x[k]
+		for k, child := range x {
 			switch childVal := child.(type) {
 			case map[string]any, []any:
 				x[k] = s.rewriteValue(childVal, k, appendPath(path, k), ctx)
 			case string:
-				x[k] = s.processTextLeaf(childVal, k, path, ctx)
+				if out := s.processTextLeaf(childVal, k, path, ctx); out != childVal {
+					x[k] = out
+					ctx.changed = true
+				}
 			case json.Number:
-				x[k] = s.processScalarLeaf(childVal, k)
+				if out := s.processScalarLeaf(childVal, k); out != childVal {
+					x[k] = out
+					ctx.changed = true
+				}
 			}
 		}
 		return x
@@ -319,9 +326,15 @@ func (s *sseStream) rewriteValue(v any, key string, path []any, ctx *eventCtx) a
 			case map[string]any, []any:
 				x[i] = s.rewriteValue(itemVal, key, appendPath(path, i), ctx)
 			case string:
-				x[i] = s.processTextLeaf(itemVal, key, path, ctx)
+				if out := s.processTextLeaf(itemVal, key, path, ctx); out != itemVal {
+					x[i] = out
+					ctx.changed = true
+				}
 			case json.Number:
-				x[i] = s.processScalarLeaf(itemVal, key)
+				if out := s.processScalarLeaf(itemVal, key); out != itemVal {
+					x[i] = out
+					ctx.changed = true
+				}
 			}
 		}
 		return x
@@ -451,7 +464,7 @@ func decodeSSEObject(data string, out *map[string]any) error {
 
 func isOpaqueLeaf(key string, parentPath []any) bool {
 	norm := strings.ToLower(strings.TrimSpace(key))
-	norm = strings.NewReplacer("_", "", "-", "").Replace(norm)
+	norm = opaqueKeyReplacer.Replace(norm)
 	switch norm {
 	case "b64json", "filedata", "inlinedata", "signature", "thoughtsignature", "encryptedcontent":
 		return true

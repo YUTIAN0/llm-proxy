@@ -19,11 +19,8 @@ type Vault struct {
 
 func newVault(maxTokens, maxBytes int) *Vault {
 	return &Vault{
-		maxTokens:   maxTokens,
-		maxBytes:    maxBytes,
-		nextIndex:   make(map[EntityType]int),
-		tokenToOrig: make(map[string]string),
-		origToToken: make(map[string]string),
+		maxTokens: maxTokens,
+		maxBytes:  maxBytes,
 	}
 }
 
@@ -39,6 +36,11 @@ func (v *Vault) TokenFor(entity EntityType, original string) (string, error) {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.origToToken == nil {
+		v.nextIndex = make(map[EntityType]int)
+		v.tokenToOrig = make(map[string]string)
+		v.origToToken = make(map[string]string)
+	}
 
 	key := tokenKey(entity, original)
 	if tok, ok := v.origToToken[key]; ok {
@@ -82,7 +84,7 @@ func (v *Vault) Len() int {
 
 // restoreTokens replaces known placeholder tokens in s with their originals.
 func (v *Vault) restoreTokens(s string) string {
-	if v == nil || s == "" || len(v.tokenToOrig) == 0 {
+	if v == nil || s == "" {
 		return s
 	}
 	if !strings.Contains(s, "[REDACTED_") {
@@ -92,11 +94,16 @@ func (v *Vault) restoreTokens(s string) string {
 	if len(matches) == 0 {
 		return s
 	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.tokenToOrig) == 0 {
+		return s
+	}
 	var b strings.Builder
 	last := 0
 	for _, m := range matches {
 		tok := s[m[0]:m[1]]
-		orig, ok := v.Lookup(tok)
+		orig, ok := v.tokenToOrig[tok]
 		if !ok {
 			continue
 		}

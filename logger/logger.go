@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -206,12 +207,20 @@ func (l *Logger) log(level Level, msg string, fields Fields) {
 	}
 
 	// Text format
-	var parts []string
-	parts = append(parts, fmt.Sprintf("[%s] %s", level.String(), msg))
+	var b bytes.Buffer
+	b.Grow(64 + len(msg))
+	b.WriteByte('[')
+	b.WriteString(level.String())
+	b.WriteString("] ")
+	b.WriteString(msg)
 	for k, v := range fields {
-		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+		b.WriteString(" | ")
+		b.WriteString(k)
+		b.WriteByte('=')
+		fmt.Fprintf(&b, "%v", v)
 	}
-	fmt.Fprintln(l.writer, strings.Join(parts, " | "))
+	b.WriteByte('\n')
+	_, _ = l.writer.Write(b.Bytes())
 }
 
 // Info logs at INFO level
@@ -237,6 +246,11 @@ func Debug(msg string, fields ...Fields) {
 // IsDebug returns true if debug logging is enabled
 func IsDebug() bool {
 	return getGlobal().level <= LevelDebug
+}
+
+// InfoEnabled reports whether INFO-level logs will be emitted.
+func InfoEnabled() bool {
+	return getGlobal().level <= LevelInfo
 }
 
 // mergeFields merges multiple Fields into one

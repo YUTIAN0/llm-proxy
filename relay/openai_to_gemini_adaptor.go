@@ -183,7 +183,7 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 
 		if isStop {
 			if info.InputTokens == 0 {
-				info.InputTokens = info.PreCountTokens
+				info.InputTokens = info.EnsurePreCountTokens()
 			}
 			c.Writer.WriteString("data: [DONE]\n\n")
 			flusher.Flush()
@@ -192,7 +192,7 @@ func (a *OpenAIToGeminiAdaptor) streamGeminiToOpenAI(c *gin.Context, resp *http.
 	}
 
 	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
+		info.InputTokens = info.EnsurePreCountTokens()
 	}
 
 	if err := scanner.Err(); err != nil {

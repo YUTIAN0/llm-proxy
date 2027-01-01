@@ -121,11 +121,19 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	return 0
 }
 
+func currentRetryPolicy() retryPolicy {
+	if rt := currentRuntime(); rt != nil {
+		return rt.retryPolicy
+	}
+	return retryPolicyFromConfig(currentConfig())
+}
+
 func shouldRetryStatus(status int) bool {
 	if currentConfig() == nil {
 		return false
 	}
-	return retryPolicyFromConfig(currentConfig()).enabled && retryPolicyFromConfig(currentConfig()).retryableStatus(status)
+	p := currentRetryPolicy()
+	return p.enabled && p.retryableStatus(status)
 }
 
 func shouldRetry(resp *http.Response) bool {

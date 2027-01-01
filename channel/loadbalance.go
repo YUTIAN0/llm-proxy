@@ -5,78 +5,124 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/llm-proxy/config"
 )
 
+type concurrencyEntry struct {
+	limit      atomic.Int64
+	active     atomic.Int64
+	configured bool
+}
+
 type concurrencyState struct {
-	mu     sync.Mutex
-	active map[string]int
-	limits map[string]int
+	mu       sync.RWMutex
+	channels map[string]*concurrencyEntry
 }
 
 var channelConcurrency = &concurrencyState{
-	active: make(map[string]int),
-	limits: make(map[string]int),
+	channels: make(map[string]*concurrencyEntry),
 }
 
 func initChannelConcurrency(channels []config.ChannelConfig) {
 	st := channelConcurrency
 	st.mu.Lock()
-	limits := make(map[string]int, len(channels))
+	next := make(map[string]*concurrencyEntry, len(channels))
 	for _, ch := range channels {
-		limits[ch.Name] = ch.MaxConcurrent
+		entry := st.channels[ch.Name]
+		if entry == nil {
+			entry = &concurrencyEntry{}
+		}
+		entry.limit.Store(int64(ch.MaxConcurrent))
+		entry.configured = true
+		next[ch.Name] = entry
 	}
 	// Preserve active counters for channels that still exist so hot reload
 	// does not lose in-flight accounting.
-	for name := range st.active {
-		if _, ok := limits[name]; !ok {
-			delete(st.active, name)
-		}
-	}
-	st.limits = limits
+	st.channels = next
 	st.mu.Unlock()
+}
+
+func concurrencyEntryFor(name string) *concurrencyEntry {
+	st := channelConcurrency
+	st.mu.RLock()
+	entry := st.channels[name]
+	st.mu.RUnlock()
+	if entry != nil {
+		return entry
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if entry = st.channels[name]; entry == nil {
+		entry = &concurrencyEntry{}
+		st.channels[name] = entry
+	}
+	return entry
 }
 
 // TryAcquireChannel reserves a concurrency slot for a channel. Returns false
 // when the channel has reached max_concurrent.
 func TryAcquireChannel(name string) bool {
-	st := channelConcurrency
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if limit := st.limits[name]; limit > 0 && st.active[name] >= limit {
-		return false
+	entry := concurrencyEntryFor(name)
+	for {
+		limit := entry.limit.Load()
+		cur := entry.active.Load()
+		if limit > 0 && cur >= limit {
+			return false
+		}
+		if entry.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	st.active[name]++
-	return true
 }
 
 // ReleaseChannel releases a concurrency slot acquired by TryAcquireChannel.
 func ReleaseChannel(name string) {
 	st := channelConcurrency
-	st.mu.Lock()
-	if st.active[name] > 0 {
-		st.active[name]--
+	st.mu.RLock()
+	entry := st.channels[name]
+	st.mu.RUnlock()
+	if entry == nil {
+		return
 	}
-	st.mu.Unlock()
+	for {
+		cur := entry.active.Load()
+		if cur <= 0 {
+			return
+		}
+		if entry.active.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
 }
 
 // ChannelActive returns the current number of in-flight requests for a channel.
 func ChannelActive(name string) int {
 	st := channelConcurrency
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.active[name]
+	st.mu.RLock()
+	entry := st.channels[name]
+	st.mu.RUnlock()
+	if entry == nil {
+		return 0
+	}
+	return int(entry.active.Load())
 }
 
 // ChannelConcurrencySnapshot returns active and limit values per channel.
 func ChannelConcurrencySnapshot() map[string]map[string]int {
 	st := channelConcurrency
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	result := make(map[string]map[string]int, len(st.limits))
-	for name, limit := range st.limits {
-		result[name] = map[string]int{"active": st.active[name], "limit": limit}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	result := make(map[string]map[string]int, len(st.channels))
+	for name, entry := range st.channels {
+		if !entry.configured {
+			continue
+		}
+		result[name] = map[string]int{
+			"active": int(entry.active.Load()),
+			"limit":  int(entry.limit.Load()),
+		}
 	}
 	return result
 }
@@ -194,9 +240,13 @@ func orderGroup(group []*config.ChannelConfig, model, strategy string) []*config
 	case "round_robin":
 		return orderRoundRobin(group, model)
 	case "least_connections":
+		activeByChannel := make(map[string]int, len(group))
+		for _, ch := range group {
+			activeByChannel[ch.Name] = ChannelActive(ch.Name)
+		}
 		sort.SliceStable(group, func(i, j int) bool {
 			wi, wj := channelWeight(group[i]), channelWeight(group[j])
-			ai, aj := ChannelActive(group[i].Name), ChannelActive(group[j].Name)
+			ai, aj := activeByChannel[group[i].Name], activeByChannel[group[j].Name]
 			li, lj := float64(ai)/float64(wi), float64(aj)/float64(wj)
 			if li != lj {
 				return li < lj

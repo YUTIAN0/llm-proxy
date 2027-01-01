@@ -103,89 +103,90 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 		info.FirstTokenLatency = info.FirstTokenTime.Sub(info.StartTime)
 	}
 
-	upstreamFormat := resolveUpstreamFormat(info, adaptor)
-	formatPair := fmt.Sprintf("%s->%s", clientFormatLabel(info.Format), upstreamFormatLabel(upstreamFormat))
+	if logger.InfoEnabled() {
+		upstreamFormat := resolveUpstreamFormat(info, adaptor)
+		formatPair := fmt.Sprintf("%s->%s", clientFormatLabel(info.Format), upstreamFormatLabel(upstreamFormat))
 
-	apiKeyTag := info.ClientAPIKeyName
-	if apiKeyTag == "" {
-		apiKeyTag = maskAPIKey(info.ClientAPIKey)
-	}
+		apiKeyTag := info.ClientAPIKeyName
+		if apiKeyTag == "" {
+			apiKeyTag = maskAPIKey(info.ClientAPIKey)
+		}
 
-	modelTag := info.OriginModel
-	if info.UpstreamModel != "" && info.UpstreamModel != info.OriginModel {
-		modelTag = info.OriginModel + "->" + info.UpstreamModel
-	}
+		modelTag := info.OriginModel
+		if info.UpstreamModel != "" && info.UpstreamModel != info.OriginModel {
+			modelTag = info.OriginModel + "->" + info.UpstreamModel
+		}
 
-	fields := logger.Fields{
-		"format":     formatPair,
-		"channel":    info.ChannelName,
-		"model":      modelTag,
-		"status":     statusCode,
-		"in_tokens":  info.InputTokens,
-		"out_tokens": info.OutputTokens,
-		"duration":   duration,
-		"api_key":    apiKeyTag,
-	}
-	if info.Endpoint != "" {
-		fields["endpoint"] = info.Endpoint
-	}
-	if info.Method != "" {
-		fields["method"] = info.Method
-	}
-	if info.UpstreamModel != "" {
-		fields["upstream_model"] = info.UpstreamModel
-	}
-	if info.CacheReadTokens > 0 {
-		fields["cache_read_tokens"] = info.CacheReadTokens
-	}
-	if info.CacheCreationTokens > 0 {
-		fields["cache_creation_tokens"] = info.CacheCreationTokens
-	}
-	if info.ReasoningTokens > 0 {
-		fields["reasoning_tokens"] = info.ReasoningTokens
-	}
-	if info.RetryCount > 0 {
-		fields["retry_count"] = info.RetryCount
-	}
-	if len(info.AttemptedChannels) > 0 {
-		fields["attempted_channels"] = strings.Join(info.AttemptedChannels, ",")
-	}
-	if up := info.effectiveUpstreamDuration(); up > 0 {
-		fields["upstream_ms"] = up.Milliseconds()
-	}
-	if info.QueueDuration > 0 {
-		fields["queue_ms"] = info.QueueDuration.Milliseconds()
-	}
-	if info.UpstreamErrorType != "" {
-		fields["error_type"] = info.UpstreamErrorType
-	}
-	if info.UpstreamErrorCode != "" {
-		fields["error_code"] = info.UpstreamErrorCode
-	}
-	if info.ResponseCache != "" {
-		fields["response_cache"] = info.ResponseCache
-	}
-	if info.PromptCacheInjected > 0 {
-		fields["prompt_cache_injected"] = info.PromptCacheInjected
-	}
+		fields := logger.Fields{
+			"format":     formatPair,
+			"channel":    info.ChannelName,
+			"model":      modelTag,
+			"status":     statusCode,
+			"in_tokens":  info.InputTokens,
+			"out_tokens": info.OutputTokens,
+			"duration":   duration,
+			"api_key":    apiKeyTag,
+		}
+		if info.Endpoint != "" {
+			fields["endpoint"] = info.Endpoint
+		}
+		if info.Method != "" {
+			fields["method"] = info.Method
+		}
+		if info.UpstreamModel != "" {
+			fields["upstream_model"] = info.UpstreamModel
+		}
+		if info.CacheReadTokens > 0 {
+			fields["cache_read_tokens"] = info.CacheReadTokens
+		}
+		if info.CacheCreationTokens > 0 {
+			fields["cache_creation_tokens"] = info.CacheCreationTokens
+		}
+		if info.ReasoningTokens > 0 {
+			fields["reasoning_tokens"] = info.ReasoningTokens
+		}
+		if info.RetryCount > 0 {
+			fields["retry_count"] = info.RetryCount
+		}
+		if len(info.AttemptedChannels) > 0 {
+			fields["attempted_channels"] = strings.Join(info.AttemptedChannels, ",")
+		}
+		if up := info.effectiveUpstreamDuration(); up > 0 {
+			fields["upstream_ms"] = up.Milliseconds()
+		}
+		if info.QueueDuration > 0 {
+			fields["queue_ms"] = info.QueueDuration.Milliseconds()
+		}
+		if info.UpstreamErrorType != "" {
+			fields["error_type"] = info.UpstreamErrorType
+		}
+		if info.UpstreamErrorCode != "" {
+			fields["error_code"] = info.UpstreamErrorCode
+		}
+		if info.ResponseCache != "" {
+			fields["response_cache"] = info.ResponseCache
+		}
+		if info.PromptCacheInjected > 0 {
+			fields["prompt_cache_injected"] = info.PromptCacheInjected
+		}
 
-	if info.IsStream {
-		fields["stream"] = true
-	}
+		if info.IsStream {
+			fields["stream"] = true
+		}
 
-	if info.FirstTokenLatency > 0 {
-		fields["first_token_ms"] = info.FirstTokenLatency.Milliseconds()
-	}
+		if info.FirstTokenLatency > 0 {
+			fields["first_token_ms"] = info.FirstTokenLatency.Milliseconds()
+		}
 
-	if err != nil {
-		fields["error"] = redactLogText(info, err.Error())
-	}
+		if err != nil {
+			fields["error"] = redactLogText(info, err.Error())
+		}
 
-	rl := logger.Request(info.RequestID)
-	rl.Info("relay request", fields)
+		logger.Request(info.RequestID).Info("relay request", fields)
+	}
 
 	// Also write audit log
-	if currentConfig() != nil && (currentConfig().Log.AuditFile != "" || logger.HasAuditSink()) {
+	if currentAuditFile() != "" || logger.HasAuditSink() {
 		writeAuditLog(info, adaptor, statusCode, duration, err)
 	}
 }
@@ -254,7 +255,7 @@ func writeAuditLog(info *RelayInfo, adaptor Adaptor, statusCode int, duration ti
 	if err != nil {
 		entry.Error = redactLogText(info, err.Error())
 	}
-	_ = logger.WriteAudit(entry, currentConfig().Log.AuditFile)
+	_ = logger.WriteAudit(entry, currentAuditFile())
 	info.AuditWritten = true
 }
 

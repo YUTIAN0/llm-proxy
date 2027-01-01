@@ -52,7 +52,7 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 	defer func() {
 		info.TokenUsage = state.Usage
 		if info.InputTokens == 0 {
-			info.InputTokens = info.PreCountTokens
+			info.InputTokens = info.EnsurePreCountTokens()
 		}
 	}()
 

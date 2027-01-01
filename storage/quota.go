@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -66,42 +65,66 @@ func nextMinute(now time.Time) time.Duration {
 	return d
 }
 
-type rowQueryer interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func (s *sqlStore) loadQuotaRow(ctx context.Context, q rowQueryer, hash, periodType, periodKey string, lock bool) (quotaRow, error) {
-	query := `SELECT requests, tokens, input_tokens, output_tokens, cache_read_tokens,
-		cache_creation_tokens, reasoning_tokens
+// loadQuotaRows fetches the minute, day and month rows in one query. When
+// lock is true on PostgreSQL the rows are locked FOR UPDATE.
+func (s *sqlStore) loadQuotaRows(ctx context.Context, q rowsQueryer, hash string, periods quotaPeriodSet, lock bool) (minute, day, month quotaRow, err error) {
+	query := `SELECT period_type, requests, tokens, input_tokens, output_tokens,
+		cache_read_tokens, cache_creation_tokens, reasoning_tokens
 		FROM api_key_quota_usage
-		WHERE api_key_hash = ? AND period_type = ? AND period_key = ?`
+		WHERE api_key_hash = ? AND (
+			(period_type = 'minute' AND period_key = ?) OR
+			(period_type = 'day' AND period_key = ?) OR
+			(period_type = 'month' AND period_key = ?)
+		)`
 	if lock && s.isPG {
 		query += " FOR UPDATE"
 	}
-	var row quotaRow
-	err := q.QueryRowContext(ctx, s.q(query), hash, periodType, periodKey).Scan(
-		&row.requests, &row.tokens, &row.inputTokens, &row.outputTokens,
-		&row.cacheRead, &row.cacheCreation, &row.reasoning,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return quotaRow{}, nil
-	}
+	rows, err := q.QueryContext(ctx, s.q(query), hash, periods.minuteKey, periods.dayKey, periods.monthKey)
 	if err != nil {
-		return quotaRow{}, err
+		return quotaRow{}, quotaRow{}, quotaRow{}, err
 	}
-	return row, nil
+	defer rows.Close()
+	for rows.Next() {
+		var periodType string
+		var row quotaRow
+		if err := rows.Scan(
+			&periodType, &row.requests, &row.tokens, &row.inputTokens, &row.outputTokens,
+			&row.cacheRead, &row.cacheCreation, &row.reasoning,
+		); err != nil {
+			return quotaRow{}, quotaRow{}, quotaRow{}, err
+		}
+		switch periodType {
+		case "minute":
+			minute = row
+		case "day":
+			day = row
+		case "month":
+			month = row
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return quotaRow{}, quotaRow{}, quotaRow{}, err
+	}
+	return minute, day, month, nil
 }
 
-const ensureQuotaRowSQL = `INSERT INTO api_key_quota_usage
+const ensureQuotaRowsSQL = `INSERT INTO api_key_quota_usage
 	(api_key_hash, period_type, period_key, updated_at_ms)
-	VALUES (?, ?, ?, ?)
+	VALUES (?, 'minute', ?, ?), (?, 'day', ?, ?), (?, 'month', ?, ?)
 	ON CONFLICT (api_key_hash, period_type, period_key)
 	DO UPDATE SET updated_at_ms = excluded.updated_at_ms`
 
-const addQuotaUsageSQL = `INSERT INTO api_key_quota_usage
+const addQuotaUsageRowsSQL = `INSERT INTO api_key_quota_usage
 	(api_key_hash, period_type, period_key, requests, tokens, input_tokens, output_tokens,
 	 cache_read_tokens, cache_creation_tokens, reasoning_tokens, updated_at_ms)
-	VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+	VALUES
+		(?, 'minute', ?, 0, ?, ?, ?, ?, ?, ?, ?),
+		(?, 'day', ?, 0, ?, ?, ?, ?, ?, ?, ?),
+		(?, 'month', ?, 0, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT (api_key_hash, period_type, period_key)
 	DO UPDATE SET
 		tokens = api_key_quota_usage.tokens + excluded.tokens,
@@ -117,36 +140,23 @@ const addQuotaUsageSQL = `INSERT INTO api_key_quota_usage
 func (s *sqlStore) ReserveQuota(ctx context.Context, apiKey string, limits QuotaLimits, now time.Time) error {
 	hash := hashAPIKey(apiKey)
 	periods := quotaPeriodsFor(now)
+	nowMS := now.UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin quota reserve: %w", err)
 	}
 	defer tx.Rollback()
 
-	periodsToEnsure := []struct {
-		typ string
-		key string
-	}{
-		{"minute", periods.minuteKey},
-		{"day", periods.dayKey},
-		{"month", periods.monthKey},
+	if _, err := tx.ExecContext(ctx, s.q(ensureQuotaRowsSQL),
+		hash, periods.minuteKey, nowMS,
+		hash, periods.dayKey, nowMS,
+		hash, periods.monthKey, nowMS,
+	); err != nil {
+		return fmt.Errorf("ensure quota rows: %w", err)
 	}
-	for _, p := range periodsToEnsure {
-		if _, err := tx.ExecContext(ctx, s.q(ensureQuotaRowSQL), hash, p.typ, p.key, now.UnixMilli()); err != nil {
-			return fmt.Errorf("ensure quota row %s: %w", p.typ, err)
-		}
-	}
-	minuteRow, err := s.loadQuotaRow(ctx, tx, hash, "minute", periods.minuteKey, true)
+	minuteRow, dayRow, monthRow, err := s.loadQuotaRows(ctx, tx, hash, periods, true)
 	if err != nil {
-		return fmt.Errorf("load minute quota: %w", err)
-	}
-	dayRow, err := s.loadQuotaRow(ctx, tx, hash, "day", periods.dayKey, true)
-	if err != nil {
-		return fmt.Errorf("load daily quota: %w", err)
-	}
-	monthRow, err := s.loadQuotaRow(ctx, tx, hash, "month", periods.monthKey, true)
-	if err != nil {
-		return fmt.Errorf("load monthly quota: %w", err)
+		return fmt.Errorf("load quota rows: %w", err)
 	}
 
 	if limits.DailyTokenQuota > 0 && dayRow.tokens >= int64(limits.DailyTokenQuota) {
@@ -179,8 +189,8 @@ func (s *sqlStore) ReserveQuota(ctx context.Context, apiKey string, limits Quota
 	}
 	updateSQL := s.q(`UPDATE api_key_quota_usage
 		SET requests = requests + 1, updated_at_ms = ?
-		WHERE api_key_hash = ? AND period_type = ? AND period_key = ?`)
-	if _, err := tx.ExecContext(ctx, updateSQL, now.UnixMilli(), hash, "minute", periods.minuteKey); err != nil {
+		WHERE api_key_hash = ? AND period_type = 'minute' AND period_key = ?`)
+	if _, err := tx.ExecContext(ctx, updateSQL, nowMS, hash, periods.minuteKey); err != nil {
 		return fmt.Errorf("increment minute requests: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -197,35 +207,18 @@ func (s *sqlStore) AddQuotaUsage(ctx context.Context, apiKey string, usage Quota
 	}
 	hash := hashAPIKey(apiKey)
 	periods := quotaPeriodsFor(now)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin quota usage: %w", err)
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, s.q(addQuotaUsageSQL))
-	if err != nil {
-		return fmt.Errorf("prepare quota usage: %w", err)
-	}
-	defer stmt.Close()
-	for _, p := range []struct {
-		typ string
-		key string
-	}{
-		{"minute", periods.minuteKey},
-		{"day", periods.dayKey},
-		{"month", periods.monthKey},
-	} {
-		if _, err := stmt.ExecContext(ctx,
-			hash, p.typ, p.key,
+	nowMS := now.UnixMilli()
+	args := make([]any, 0, 27)
+	for _, periodKey := range []string{periods.minuteKey, periods.dayKey, periods.monthKey} {
+		args = append(args,
+			hash, periodKey,
 			total, usage.InputTokens, usage.OutputTokens,
 			usage.CacheReadTokens, usage.CacheCreationTokens, usage.ReasoningTokens,
-			now.UnixMilli(),
-		); err != nil {
-			return fmt.Errorf("add quota usage %s: %w", p.typ, err)
-		}
+			nowMS,
+		)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit quota usage: %w", err)
+	if _, err := s.db.ExecContext(ctx, s.q(addQuotaUsageRowsSQL), args...); err != nil {
+		return fmt.Errorf("add quota usage: %w", err)
 	}
 	return nil
 }
@@ -234,17 +227,9 @@ func (s *sqlStore) AddQuotaUsage(ctx context.Context, apiKey string, usage Quota
 func (s *sqlStore) QuotaStatus(ctx context.Context, apiKey string, now time.Time) (QuotaSnapshot, error) {
 	hash := hashAPIKey(apiKey)
 	periods := quotaPeriodsFor(now)
-	minuteRow, err := s.loadQuotaRow(ctx, s.db, hash, "minute", periods.minuteKey, false)
+	minuteRow, dayRow, monthRow, err := s.loadQuotaRows(ctx, s.db, hash, periods, false)
 	if err != nil {
-		return QuotaSnapshot{}, fmt.Errorf("load minute quota: %w", err)
-	}
-	dayRow, err := s.loadQuotaRow(ctx, s.db, hash, "day", periods.dayKey, false)
-	if err != nil {
-		return QuotaSnapshot{}, fmt.Errorf("load daily quota: %w", err)
-	}
-	monthRow, err := s.loadQuotaRow(ctx, s.db, hash, "month", periods.monthKey, false)
-	if err != nil {
-		return QuotaSnapshot{}, fmt.Errorf("load monthly quota: %w", err)
+		return QuotaSnapshot{}, fmt.Errorf("load quota rows: %w", err)
 	}
 	return QuotaSnapshot{
 		MinuteRequests: minuteRow.requests,

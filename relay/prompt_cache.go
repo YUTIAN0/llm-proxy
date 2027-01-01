@@ -31,6 +31,9 @@ func applyPromptCacheBetaHeader(req *http.Header, info *RelayInfo) {
 }
 
 func currentPromptCacheConfig() config.PromptCacheResolved {
+	if rt := currentRuntime(); rt != nil {
+		return rt.promptCache
+	}
 	cfg := currentConfig()
 	if cfg == nil {
 		return (config.PromptCacheConfig{}).Resolved()

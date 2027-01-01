@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"sort"
 	"strings"
 )
 
@@ -48,14 +47,9 @@ func (s *Session) processRawResponse(body []byte) []byte {
 func (s *Session) processResponseJSONValue(v any, key string) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
 		changed := false
-		for _, k := range keys {
-			nv, ch := s.processResponseJSONValue(x[k], k)
+		for k, v := range x {
+			nv, ch := s.processResponseJSONValue(v, k)
 			if ch {
 				x[k] = nv
 				changed = true

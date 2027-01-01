@@ -117,13 +117,16 @@ func (a *OpenAIAdaptor) streamResponse(c *gin.Context, resp *http.Response, info
 			if strings.HasPrefix(line, "data:") {
 				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 				if data != "" && data != "[DONE]" {
-					var chunk map[string]any
+					var chunk struct {
+						Model string         `json:"model"`
+						Usage map[string]any `json:"usage"`
+					}
 					if json.Unmarshal([]byte(data), &chunk) == nil {
-						if m, ok := chunk["model"].(string); ok && m != "" {
-							info.UpstreamModel = m
+						if chunk.Model != "" {
+							info.UpstreamModel = chunk.Model
 						}
-						if usage, ok := chunk["usage"].(map[string]any); ok {
-							applyOpenAIUsage(&info.TokenUsage, usage)
+						if chunk.Usage != nil {
+							applyOpenAIUsage(&info.TokenUsage, chunk.Usage)
 						}
 					}
 					if !info.FirstTokenRecorded {
@@ -145,7 +148,7 @@ func (a *OpenAIAdaptor) streamResponse(c *gin.Context, resp *http.Response, info
 		}
 	}
 	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
+		info.InputTokens = info.EnsurePreCountTokens()
 	}
 	return nil
 }

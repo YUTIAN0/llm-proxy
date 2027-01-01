@@ -50,24 +50,34 @@ type multipartPart struct {
 // extractAndRewriteModel pulls the model field from a JSON or multipart body
 // and, when it resolves to an alias, rewrites it while preserving every other
 // field and file part.
-func extractAndRewriteModel(body []byte, contentType string) (model string, outBody []byte, outContentType string, err error) {
+func extractAndRewriteModel(body []byte, contentType string) (model string, stream bool, outBody []byte, outContentType string, err error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		var req map[string]any
-		if err := json.Unmarshal(body, &req); err != nil {
-			return "", body, contentType, err
+		// Lightweight probe first: most requests have no model alias, so we
+		// avoid materializing the full map unless a rewrite is required.
+		var probe struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
 		}
-		model, _ = req["model"].(string)
+		if err := json.Unmarshal(body, &probe); err != nil {
+			return "", false, body, contentType, err
+		}
+		model = probe.Model
+		stream = probe.Stream
 		resolved := channel.ResolveModelAlias(model)
 		if model != "" && resolved != model {
+			var req map[string]any
+			if err := json.Unmarshal(body, &req); err != nil {
+				return "", stream, body, contentType, err
+			}
 			req["model"] = resolved
 			b, err := json.Marshal(req)
 			if err != nil {
-				return model, body, contentType, err
+				return model, stream, body, contentType, err
 			}
-			return model, b, contentType, nil
+			return model, stream, b, contentType, nil
 		}
-		return model, body, contentType, nil
+		return model, stream, body, contentType, nil
 	}
 
 	mediaType, params, parseErr := mime.ParseMediaType(contentType)
@@ -76,7 +86,7 @@ func extractAndRewriteModel(body []byte, contentType string) (model string, outB
 		if outContentType == "" {
 			outContentType = "application/json"
 		}
-		return "", body, outContentType, nil
+		return "", false, body, outContentType, nil
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 	var parts []multipartPart
@@ -86,12 +96,12 @@ func extractAndRewriteModel(body []byte, contentType string) (model string, outB
 			break
 		}
 		if err != nil {
-			return "", body, contentType, err
+			return "", false, body, contentType, err
 		}
 		data, err := io.ReadAll(part)
 		part.Close()
 		if err != nil {
-			return "", body, contentType, err
+			return "", false, body, contentType, err
 		}
 		if part.FormName() == "model" && model == "" {
 			model = strings.TrimSpace(string(data))
@@ -105,7 +115,7 @@ func extractAndRewriteModel(body []byte, contentType string) (model string, outB
 
 	resolved := channel.ResolveModelAlias(model)
 	if model == "" || resolved == model {
-		return model, body, contentType, nil
+		return model, false, body, contentType, nil
 	}
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
@@ -118,20 +128,20 @@ func extractAndRewriteModel(body []byte, contentType string) (model string, outB
 		_, dispParams, _ := mime.ParseMediaType(disposition)
 		partWriter, err := writer.CreatePart(header)
 		if err != nil {
-			return model, body, contentType, err
+			return model, false, body, contentType, err
 		}
 		data := p.data
 		if dispParams["name"] == "model" {
 			data = []byte(resolved)
 		}
 		if _, err := partWriter.Write(data); err != nil {
-			return model, body, contentType, err
+			return model, false, body, contentType, err
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return model, body, contentType, err
+		return model, false, body, contentType, err
 	}
-	return model, buf.Bytes(), writer.FormDataContentType(), nil
+	return model, false, buf.Bytes(), writer.FormDataContentType(), nil
 }
 
 func buildPassthroughURL(baseURL, path, rawQuery string) string {
@@ -255,13 +265,16 @@ func RelayPassthroughHandler(c *gin.Context) {
 	restoreSensitiveWriter := installSensitiveResponseWriter(c, info)
 	defer restoreSensitiveWriter()
 	contentType := c.GetHeader("Content-Type")
-	model, body, upstreamContentType, err := extractAndRewriteModel(rawBody, contentType)
+	model, stream, body, upstreamContentType, err := extractAndRewriteModel(rawBody, contentType)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to parse request: " + err.Error()})
 		return
 	}
 	info.OriginModel = model
 	info.UpstreamModel = channel.ResolveModelAlias(model)
+	if stream {
+		info.IsStream = true
+	}
 
 	clientAPIKey := extractClientAPIKey(c)
 	info.ClientAPIKey = clientAPIKey
@@ -339,14 +352,6 @@ func RelayPassthroughHandler(c *gin.Context) {
 	if !cfg.Retry.Enabled {
 		candidates = candidates[:1]
 	}
-	if !info.IsStream {
-		var streamReq struct {
-			Stream bool `json:"stream"`
-		}
-		if json.Unmarshal(rawBody, &streamReq) == nil && streamReq.Stream {
-			info.IsStream = true
-		}
-	}
 	prepareResponseCache(c, info, cfg, rawBody, model)
 	if lookupResponseCache(c, info) {
 		return
@@ -358,7 +363,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 	if maxAttempts > len(candidates) {
 		maxAttempts = len(candidates)
 	}
-	policy := retryPolicyFromConfig(cfg)
+	policy := currentRetryPolicy()
 
 	var lastErr error
 	allBusy := true

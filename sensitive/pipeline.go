@@ -60,8 +60,8 @@ func (p *TextPipeline) Feed(data []byte) []byte {
 		}
 		chunk := p.pending[:cut]
 		out := p.processChunk(string(chunk))
-		rest := p.pending[cut:]
-		p.pending = append([]byte(nil), rest...)
+		copy(p.pending, p.pending[cut:])
+		p.pending = p.pending[:len(p.pending)-cut]
 		return []byte(out)
 	}
 
@@ -105,8 +105,8 @@ func (p *TextPipeline) Feed(data []byte) []byte {
 		}
 	}
 	out := p.applyFilterAndRestore(prefix, prefixSpans)
-	rest := p.pending[safeCut:]
-	p.pending = append([]byte(nil), rest...)
+	copy(p.pending, p.pending[safeCut:])
+	p.pending = p.pending[:len(p.pending)-safeCut]
 	return []byte(out)
 }
 

@@ -142,11 +142,17 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	// Tool call tracking (ordered for deterministic output)
 	toolCallIndexByID := make(map[string]int)
 	toolCallNameByID := make(map[string]string)
-	toolCallArgsByID := make(map[string]string)
+	toolCallArgsByID := make(map[string]*strings.Builder)
 	toolCallItemIDByID := make(map[string]string)
 	toolCallOutputIndexByID := make(map[string]int)
 	toolCallBlockToID := make(map[int]string)
 	toolCallOrder := make([]string, 0)
+	toolCallArgs := func(callID string) string {
+		if b := toolCallArgsByID[callID]; b != nil {
+			return b.String()
+		}
+		return ""
+	}
 
 	sendEvent := func(eventType string, data map[string]any) bool {
 		if data == nil {
@@ -208,16 +214,16 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	}
 
 	var eventType string
-	dataStr := ""
+	var dataStr strings.Builder
 	processEvent := func() bool {
-		if dataStr == "" {
+		if dataStr.Len() == 0 {
 			eventType = ""
 			return false
 		}
-		rawData := dataStr
+		rawData := dataStr.String()
 		evType := eventType
 		eventType = ""
-		dataStr = ""
+		dataStr.Reset()
 
 		var event map[string]any
 		if err := json.Unmarshal([]byte(rawData), &event); err != nil {
@@ -320,7 +326,12 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 				if cid != "" {
 					partialJSON, _ := delta["partial_json"].(string)
 					if partialJSON != "" {
-						toolCallArgsByID[cid] += partialJSON
+						b := toolCallArgsByID[cid]
+						if b == nil {
+							b = &strings.Builder{}
+							toolCallArgsByID[cid] = b
+						}
+						b.WriteString(partialJSON)
 						sendEvent("response.function_call_arguments.delta", map[string]any{
 							"output_index":  toolCallOutputIndexByID[cid],
 							"content_index": 0,
@@ -366,11 +377,10 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 		}
 		if strings.HasPrefix(line, "data:") {
 			chunk := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
-			if dataStr != "" {
-				dataStr += "\n" + chunk
-			} else {
-				dataStr = chunk
+			if dataStr.Len() > 0 {
+				dataStr.WriteByte('\n')
 			}
+			dataStr.WriteString(chunk)
 		}
 	}
 	_ = processEvent()
@@ -396,7 +406,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	for _, callID := range toolCallOrder {
 		itemID := toolCallItemIDByID[callID]
 		name := toolCallNameByID[callID]
-		args := toolCallArgsByID[callID]
+		args := toolCallArgs(callID)
 		sendEvent("response.output_item.done", map[string]any{
 			"output_index": toolCallOutputIndexByID[callID],
 			"item": map[string]any{
@@ -435,8 +445,10 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 	}
 
 	// Estimate usage
-	if info.InputTokens == 0 && info.PreCountTokens > 0 {
-		info.InputTokens = info.PreCountTokens
+	if info.InputTokens == 0 {
+		if n := info.EnsurePreCountTokens(); n > 0 {
+			info.InputTokens = n
+		}
 	}
 	if info.OutputTokens == 0 && usageText.Len() > 0 {
 		info.OutputTokens = len(usageText.String()) / 4
@@ -478,7 +490,7 @@ func (a *ResponsesToClaudeAdaptor) streamClaudeToResponses(c *gin.Context, httpR
 				"id":        toolCallItemIDByID[callID],
 				"call_id":   callID,
 				"name":      toolCallNameByID[callID],
-				"arguments": toolCallArgsByID[callID],
+				"arguments": toolCallArgs(callID),
 			},
 		})
 	}

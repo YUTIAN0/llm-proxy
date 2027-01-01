@@ -18,6 +18,7 @@ var (
 	skipVerify      bool
 	proxyEnabled    bool
 	sharedTransport *http.Transport
+	sharedClients   = make(map[time.Duration]*http.Client)
 )
 
 // Init sets up the shared upstream transport based on proxy config.
@@ -35,10 +36,13 @@ func rebuildTransportLocked() {
 		sharedTransport.CloseIdleConnections()
 	}
 	tr := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 20,
+		MaxIdleConns:        200,
+		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
+	sharedClients = make(map[time.Duration]*http.Client)
 	if skipVerify {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
@@ -95,16 +99,28 @@ func SetVerifySSL(verify bool) {
 func GetClientWithTimeout(timeout time.Duration) *http.Client {
 	proxyMu.RLock()
 	tr := sharedTransport
-	proxyMu.RUnlock()
-	if tr == nil {
-		proxyMu.Lock()
-		if sharedTransport == nil {
-			rebuildTransportLocked()
+	if tr != nil {
+		if client := sharedClients[timeout]; client != nil {
+			proxyMu.RUnlock()
+			return client
 		}
-		tr = sharedTransport
-		proxyMu.Unlock()
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}
+	proxyMu.RUnlock()
+
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	if sharedTransport == nil {
+		rebuildTransportLocked()
+	}
+	if client := sharedClients[timeout]; client != nil {
+		return client
+	}
+	client := &http.Client{Transport: sharedTransport, Timeout: timeout}
+	if sharedClients == nil {
+		sharedClients = make(map[time.Duration]*http.Client)
+	}
+	sharedClients[timeout] = client
+	return client
 }
 
 // CloseIdleConnections closes pooled idle upstream connections. Called during

@@ -629,7 +629,7 @@ func (a *GeminiToOpenAIAdaptor) streamGeminiResponse(c *gin.Context, resp *http.
 	}
 
 	if info.InputTokens == 0 {
-		info.InputTokens = info.PreCountTokens
+		info.InputTokens = info.EnsurePreCountTokens()
 	}
 
 	if err := scanner.Err(); err != nil {

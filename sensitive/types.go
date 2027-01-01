@@ -47,6 +47,7 @@ type compiledCustom struct {
 type Engine struct {
 	cfg    config.SensitiveFilterResolved
 	custom []compiledCustom
+	rules  []regexRule
 }
 
 // NewEngine compiles the sensitive filter configuration. It returns (nil, nil)
@@ -57,6 +58,18 @@ func NewEngine(raw config.SensitiveFilterConfig) (*Engine, error) {
 		return nil, nil
 	}
 	e := &Engine{cfg: resolved}
+	if resolved.Password {
+		e.rules = append(e.rules, passwordRules...)
+	}
+	if resolved.Secrets {
+		e.rules = append(e.rules, secretRules...)
+	}
+	if resolved.PII {
+		e.rules = append(e.rules, piiRules...)
+	}
+	if resolved.HighEntropy {
+		e.rules = append(e.rules, highEntropyRule)
+	}
 	seen := make(map[string]bool, len(resolved.Custom))
 	for _, cr := range resolved.Custom {
 		name := sanitizeTypeName(cr.Name)
@@ -140,7 +153,6 @@ func (e *Engine) NewSession() *Session {
 		RestoreResponse: e.cfg.RestoreResponse,
 		FilterResponse:  e.cfg.FilterResponse,
 		RedactLogs:      e.cfg.RedactLogs,
-		byType:          make(map[EntityType]int),
 	}
 }
 
@@ -164,6 +176,9 @@ func (s *Session) record(kind string, entity EntityType, n int) {
 		s.ResponseRedacted += n
 	case "log":
 		s.LogRedacted += n
+	}
+	if s.byType == nil {
+		s.byType = make(map[EntityType]int)
 	}
 	s.byType[entity] += n
 }

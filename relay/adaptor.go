@@ -40,7 +40,9 @@ type RelayInfo struct {
 	IsStream         bool
 	CustomHeaders    map[string]string
 	TokenUsage
-	PreCountTokens         int    // input tokens counted via tiktoken before sending to upstream
+	PreCountTokens         int // input tokens counted via tiktoken before sending to upstream
+	preCountFn             func() int
+	preCountDone           bool
 	LastUpstreamStatusCode int    // HTTP status code from last upstream response, used by auto-detect
 	ThinkingLevel          string // "high", "medium", "low", "none", or "" (no suffix)
 	RequestID              string
@@ -62,6 +64,41 @@ type RelayInfo struct {
 	PromptCacheInjected    int
 	PromptCacheExtendedTTL bool
 	responseCacheKey       string
+}
+
+// SetPreCountProvider registers a lazy token counter that is evaluated only
+// when upstream usage is missing. This keeps tiktoken off the hot path.
+func (info *RelayInfo) SetPreCountProvider(fn func() int) {
+	if info == nil {
+		return
+	}
+	info.PreCountTokens = 0
+	info.preCountFn = fn
+	info.preCountDone = false
+}
+
+// EnsurePreCountTokens returns the pre-counted input token estimate, computing
+// it on first use.
+func (info *RelayInfo) EnsurePreCountTokens() int {
+	if info == nil {
+		return 0
+	}
+	if info.preCountDone || info.preCountFn == nil {
+		return info.PreCountTokens
+	}
+	info.preCountDone = true
+	info.PreCountTokens = info.preCountFn()
+	return info.PreCountTokens
+}
+
+// ResetPreCount clears the lazy token counter and cached value.
+func (info *RelayInfo) ResetPreCount() {
+	if info == nil {
+		return
+	}
+	info.PreCountTokens = 0
+	info.preCountFn = nil
+	info.preCountDone = false
 }
 
 // SSE event structs to maintain correct field order in JSON output.

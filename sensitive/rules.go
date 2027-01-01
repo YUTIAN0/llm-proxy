@@ -46,7 +46,8 @@ var (
 	reIBAN       = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b`)
 
 	// Optional high-entropy rule
-	reHighEntropy = regexp.MustCompile(`[A-Za-z0-9+/=_-]{20,}`)
+	reHighEntropy   = regexp.MustCompile(`[A-Za-z0-9+/=_-]{20,}`)
+	highEntropyRule = regexRule{re: reHighEntropy, group: 0, entity: EntitySecret, priority: 40, validate: validHighEntropy}
 )
 
 var (
@@ -180,7 +181,7 @@ func validHighEntropy(v string) bool {
 		return false
 	}
 	var hasLower, hasUpper, hasDigit bool
-	freq := make(map[byte]int, 64)
+	var freq [256]int
 	for i := 0; i < len(v); i++ {
 		c := v[i]
 		freq[c]++
@@ -209,6 +210,9 @@ func validHighEntropy(v string) bool {
 	n := float64(len(v))
 	entropy := 0.0
 	for _, count := range freq {
+		if count == 0 {
+			continue
+		}
 		p := float64(count) / n
 		entropy -= p * math.Log2(p)
 	}
@@ -217,21 +221,8 @@ func validHighEntropy(v string) bool {
 
 func (e *Engine) collectSpans(s string) []Span {
 	skip := placeholderSpans(s)
-	var rules []regexRule
-	if e.cfg.Password {
-		rules = append(rules, passwordRules...)
-	}
-	if e.cfg.Secrets {
-		rules = append(rules, secretRules...)
-	}
-	if e.cfg.PII {
-		rules = append(rules, piiRules...)
-	}
-	if e.cfg.HighEntropy {
-		rules = append(rules, regexRule{re: reHighEntropy, group: 0, entity: EntitySecret, priority: 40, validate: validHighEntropy})
-	}
 	var spans []Span
-	for _, rule := range rules {
+	for _, rule := range e.rules {
 		spans = appendRuleSpans(spans, s, rule)
 	}
 	for _, custom := range e.custom {

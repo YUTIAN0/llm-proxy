@@ -16,6 +16,12 @@ type Manager struct {
 	apiKeys        map[string]*config.APIKeyConfig
 	cfg            *config.Config
 	mu             sync.RWMutex
+
+	sortedChannelNames []string
+	channelsByModel    map[string][]*config.ChannelConfig
+	channelByAPIKey    map[string]*config.ChannelConfig
+	channelByFormat    map[string]*config.ChannelConfig
+	apiKeyPatterns     map[*config.APIKeyConfig][]string
 }
 
 var manager = &Manager{
@@ -32,15 +38,57 @@ func Init(cfg *config.Config) {
 	manager.apiKeys = make(map[string]*config.APIKeyConfig, len(cfg.APIKeys))
 	manager.defaultChannel = cfg.DefaultChannel
 	manager.cfg = cfg
+	names := make([]string, 0, len(cfg.Channels))
 	for i := range cfg.Channels {
 		ch := &cfg.Channels[i]
 		manager.channels[ch.Name] = ch
+		names = append(names, ch.Name)
 		metrics.SetChannelHealth(ch.Name, string(GetHealthStatus(ch.Name)))
 	}
+	sort.Strings(names)
+	manager.sortedChannelNames = names
+	channelsByModel := make(map[string][]*config.ChannelConfig)
+	channelByAPIKey := make(map[string]*config.ChannelConfig)
+	channelByFormat := make(map[string]*config.ChannelConfig)
+	for _, name := range names {
+		ch := manager.channels[name]
+		seenModels := make(map[string]bool, len(ch.Models))
+		for _, m := range ch.Models {
+			if seenModels[m] {
+				continue
+			}
+			seenModels[m] = true
+			channelsByModel[m] = append(channelsByModel[m], ch)
+		}
+		if ch.APIKey != "" {
+			if _, exists := channelByAPIKey[ch.APIKey]; !exists {
+				channelByAPIKey[ch.APIKey] = ch
+			}
+		}
+		if _, exists := channelByFormat[ch.Format]; !exists {
+			channelByFormat[ch.Format] = ch
+		}
+	}
+	manager.channelsByModel = channelsByModel
+	manager.channelByAPIKey = channelByAPIKey
+	manager.channelByFormat = channelByFormat
+	apiKeyPatterns := make(map[*config.APIKeyConfig][]string, len(cfg.APIKeys))
 	for i := range cfg.APIKeys {
 		k := &cfg.APIKeys[i]
 		manager.apiKeys[k.Key] = k
+		patterns := make([]string, 0, len(k.Channels))
+		for p := range k.Channels {
+			patterns = append(patterns, p)
+		}
+		sort.Slice(patterns, func(a, b int) bool {
+			if len(patterns[a]) != len(patterns[b]) {
+				return len(patterns[a]) > len(patterns[b])
+			}
+			return patterns[a] < patterns[b]
+		})
+		apiKeyPatterns[k] = patterns
 	}
+	manager.apiKeyPatterns = apiKeyPatterns
 	initChannelConcurrency(cfg.Channels)
 	resetLoadBalancerState()
 	manager.mu.Unlock()
@@ -70,13 +118,13 @@ func ResolveChannelCandidates(apiKey, model string) ([]*config.ChannelConfig, *c
 		resolvedModel := resolveModelAliasLocked(model)
 		// Explicit model -> channel mapping wins. Check the raw model first,
 		// then the alias-resolved model.
-		if names := resolveChannelNamesForModel(ak, model); len(names) > 0 {
+		if names := resolveChannelNamesForModel(ak, manager.apiKeyPatterns[ak], model); len(names) > 0 {
 			if chs := channelsByNamesLocked(names); len(chs) > 0 {
 				return chs, ak, ak.Name
 			}
 		}
 		if resolvedModel != model {
-			if names := resolveChannelNamesForModel(ak, resolvedModel); len(names) > 0 {
+			if names := resolveChannelNamesForModel(ak, manager.apiKeyPatterns[ak], resolvedModel); len(names) > 0 {
 				if chs := channelsByNamesLocked(names); len(chs) > 0 {
 					return chs, ak, ak.Name
 				}
@@ -95,16 +143,8 @@ func ResolveChannelCandidates(apiKey, model string) ([]*config.ChannelConfig, *c
 	// client key must not match channels that have no upstream API key,
 	// otherwise model routing and load balancing would always pick one.
 	if apiKey != "" {
-		names := make([]string, 0, len(manager.channels))
-		for name := range manager.channels {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			ch := manager.channels[name]
-			if ch.APIKey == apiKey {
-				return []*config.ChannelConfig{ch}, nil, ch.Name
-			}
+		if ch := manager.channelByAPIKey[apiKey]; ch != nil {
+			return []*config.ChannelConfig{ch}, nil, ch.Name
 		}
 	}
 
@@ -121,21 +161,23 @@ func ResolveChannelCandidates(apiKey, model string) ([]*config.ChannelConfig, *c
 
 // resolveChannelNamesForModel returns all channels mapped to the first matching
 // model pattern, preserving the configured slice order.
-func resolveChannelNamesForModel(ak *config.APIKeyConfig, model string) []string {
+func resolveChannelNamesForModel(ak *config.APIKeyConfig, patterns []string, model string) []string {
 	if ak == nil || len(ak.Channels) == 0 {
 		return nil
 	}
-	keys := make([]string, 0, len(ak.Channels))
-	for k := range ak.Channels {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if len(keys[i]) != len(keys[j]) {
-			return len(keys[i]) > len(keys[j])
+	if patterns == nil {
+		patterns = make([]string, 0, len(ak.Channels))
+		for k := range ak.Channels {
+			patterns = append(patterns, k)
 		}
-		return keys[i] < keys[j]
-	})
-	for _, pattern := range keys {
+		sort.Slice(patterns, func(i, j int) bool {
+			if len(patterns[i]) != len(patterns[j]) {
+				return len(patterns[i]) > len(patterns[j])
+			}
+			return patterns[i] < patterns[j]
+		})
+	}
+	for _, pattern := range patterns {
 		if modelMatch(pattern, model) && len(ak.Channels[pattern]) > 0 {
 			return ak.Channels[pattern]
 		}
@@ -161,25 +203,14 @@ func channelsByNamesLocked(names []string) []*config.ChannelConfig {
 // channelsForModelLocked returns every channel that lists model, sorted by
 // channel name for deterministic priority ties.
 func channelsForModelLocked(model string) []*config.ChannelConfig {
-	names := make([]string, 0, len(manager.channels))
-	for name := range manager.channels {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	result := make([]*config.ChannelConfig, 0)
 	if model == "" {
-		return result
+		return nil
 	}
-	for _, name := range names {
-		ch := manager.channels[name]
-		for _, m := range ch.Models {
-			if m == model {
-				result = append(result, ch)
-				break
-			}
-		}
+	chs := manager.channelsByModel[model]
+	if len(chs) == 0 {
+		return nil
 	}
-	return result
+	return append([]*config.ChannelConfig(nil), chs...)
 }
 
 // resolveChannelForModel determines which channel to use based on model
@@ -301,19 +332,7 @@ func GetByName(name string) *config.ChannelConfig {
 func GetByFormat(format string) *config.ChannelConfig {
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
-
-	names := make([]string, 0, len(manager.channels))
-	for name := range manager.channels {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		ch := manager.channels[name]
-		if ch.Format == format {
-			return ch
-		}
-	}
-	return nil
+	return manager.channelByFormat[format]
 }
 
 func GetDefault() *config.ChannelConfig {
@@ -380,12 +399,8 @@ func IsKeyRecognized(apiKey string) bool {
 	if _, ok := manager.apiKeys[apiKey]; ok {
 		return true
 	}
-	for _, ch := range manager.channels {
-		if ch.APIKey == apiKey {
-			return true
-		}
-	}
-	return false
+	_, ok := manager.channelByAPIKey[apiKey]
+	return ok
 }
 
 // ValidateAPIKey returns true if the API key is configured in api_keys section.
@@ -529,49 +544,63 @@ func GetAllAPIKeys() []string {
 // excluding channels that are unhealthy when excludeUnhealthy is true.
 func GetOrderedChannels(excludeUnhealthy bool) []*config.ChannelConfig {
 	manager.mu.RLock()
-	defer manager.mu.RUnlock()
-
-	channels := make([]*config.ChannelConfig, 0, len(manager.channels))
-	for _, ch := range manager.channels {
-		channels = append(channels, ch)
+	names := manager.sortedChannelNames
+	channels := make([]*config.ChannelConfig, 0, len(names))
+	for _, name := range names {
+		if ch := manager.channels[name]; ch != nil {
+			channels = append(channels, ch)
+		}
 	}
+	manager.mu.RUnlock()
 
-	// Sort by health status
-	sort.Slice(channels, func(i, j int) bool {
-		si := GetHealthStatus(channels[i].Name)
-		sj := GetHealthStatus(channels[j].Name)
-		// healthy > unknown > unhealthy
-		rank := func(s HealthStatus) int {
-			switch s {
-			case Healthy:
-				return 2
-			case Unknown:
-				return 1
-			case Unhealthy:
-				return 0
-			default:
-				return 1
-			}
-		}
-		ri, rj := rank(si), rank(sj)
-		if ri != rj {
-			return ri > rj
-		}
-		return channels[i].Name < channels[j].Name
-	})
-
-	if !excludeUnhealthy {
+	if len(channels) == 0 {
 		return channels
 	}
+	statuses := make([]HealthStatus, len(channels))
+	for i, ch := range channels {
+		statuses[i] = GetHealthStatus(ch.Name)
+	}
+	rank := func(s HealthStatus) int {
+		switch s {
+		case Healthy:
+			return 2
+		case Unknown:
+			return 1
+		case Unhealthy:
+			return 0
+		default:
+			return 1
+		}
+	}
+	order := make([]int, len(channels))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := order[i], order[j]
+		ra, rb := rank(statuses[a]), rank(statuses[b])
+		if ra != rb {
+			return ra > rb
+		}
+		return channels[a].Name < channels[b].Name
+	})
+	ordered := make([]*config.ChannelConfig, len(channels))
+	for i, idx := range order {
+		ordered[i] = channels[idx]
+	}
 
-	result := make([]*config.ChannelConfig, 0, len(channels))
-	for _, ch := range channels {
-		if GetHealthStatus(ch.Name) != Unhealthy {
+	if !excludeUnhealthy {
+		return ordered
+	}
+
+	result := make([]*config.ChannelConfig, 0, len(ordered))
+	for i, ch := range ordered {
+		if statuses[order[i]] != Unhealthy {
 			result = append(result, ch)
 		}
 	}
 	if len(result) == 0 {
-		return channels
+		return ordered
 	}
 	return result
 }

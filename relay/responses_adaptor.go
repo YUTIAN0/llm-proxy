@@ -146,12 +146,18 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	// Tool call tracking (ordered for deterministic output)
 	toolCallIndexByID := make(map[string]int)
 	toolCallNameByID := make(map[string]string)
-	toolCallArgsByID := make(map[string]string)
+	toolCallArgsByID := make(map[string]*strings.Builder)
 	toolCallArgsSentLen := make(map[string]int)
 	toolCallItemIDByID := make(map[string]string)
 	toolCallOutputIndexByID := make(map[string]int)
 	toolCallOrder := make([]string, 0)
 	toolCallAdded := make(map[string]bool)
+	toolCallArgs := func(callID string) string {
+		if b := toolCallArgsByID[callID]; b != nil {
+			return b.String()
+		}
+		return ""
+	}
 
 	sendEvent := func(eventType string, data map[string]any) bool {
 		if data == nil {
@@ -329,12 +335,19 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 						}
 					}
 
+					var appendedArgs string
 					if fn != nil {
 						if name, ok := fn["name"].(string); ok && name != "" && callID != "" {
 							toolCallNameByID[callID] = name
 						}
 						if args, ok := fn["arguments"].(string); ok && args != "" && callID != "" {
-							toolCallArgsByID[callID] += args
+							b := toolCallArgsByID[callID]
+							if b == nil {
+								b = &strings.Builder{}
+								toolCallArgsByID[callID] = b
+							}
+							b.WriteString(args)
+							appendedArgs = args
 						}
 					}
 
@@ -361,10 +374,20 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 							})
 						}
 						if toolCallAdded[callID] {
+							b := toolCallArgsByID[callID]
+							total := 0
+							if b != nil {
+								total = b.Len()
+							}
 							sentLen := toolCallArgsSentLen[callID]
-							if len(toolCallArgsByID[callID]) > sentLen {
-								deltaArgs := toolCallArgsByID[callID][sentLen:]
-								toolCallArgsSentLen[callID] = len(toolCallArgsByID[callID])
+							if total > sentLen {
+								var deltaArgs string
+								if appendedArgs != "" && sentLen == total-len(appendedArgs) {
+									deltaArgs = appendedArgs
+								} else if b != nil {
+									deltaArgs = b.String()[sentLen:]
+								}
+								toolCallArgsSentLen[callID] = total
 								sendEvent("response.function_call_arguments.delta", map[string]any{
 									"output_index":  outputIndex,
 									"content_index": 0,
@@ -421,7 +444,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	for _, callID := range toolCallOrder {
 		itemID := toolCallItemIDByID[callID]
 		name := toolCallNameByID[callID]
-		args := toolCallArgsByID[callID]
+		args := toolCallArgs(callID)
 		sendEvent("response.function_call_arguments.done", map[string]any{
 			"output_index": toolCallOutputIndexByID[callID],
 			"item_id":      itemID,
@@ -465,8 +488,10 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 	}
 
 	// Estimate usage
-	if info.InputTokens == 0 && info.PreCountTokens > 0 {
-		info.InputTokens = info.PreCountTokens
+	if info.InputTokens == 0 {
+		if n := info.EnsurePreCountTokens(); n > 0 {
+			info.InputTokens = n
+		}
 	}
 	if info.OutputTokens == 0 && usageText.Len() > 0 {
 		info.OutputTokens = len(usageText.String()) / 4
@@ -508,7 +533,7 @@ func (a *ResponsesAdaptor) streamChatToResponses(c *gin.Context, httpResp *http.
 				"id":        toolCallItemIDByID[callID],
 				"call_id":   callID,
 				"name":      toolCallNameByID[callID],
-				"arguments": toolCallArgsByID[callID],
+				"arguments": toolCallArgs(callID),
 			},
 		})
 	}

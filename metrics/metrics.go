@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -120,7 +121,7 @@ func (h *histogram) observe(v float64) {
 type Collectors struct {
 	mu                sync.RWMutex
 	start             time.Time
-	inflight          int64
+	inflight          atomic.Int64
 	requests          counterMap[requestKey]
 	requestDuration   *histogram
 	upstreamRequests  counterMap[upstreamKey]
@@ -172,23 +173,24 @@ func Reset() {
 }
 
 func IncInFlight() {
-	defaultCollectors.mu.Lock()
-	defaultCollectors.inflight++
-	defaultCollectors.mu.Unlock()
+	defaultCollectors.inflight.Add(1)
 }
 
 func DecInFlight() {
-	defaultCollectors.mu.Lock()
-	if defaultCollectors.inflight > 0 {
-		defaultCollectors.inflight--
+	c := defaultCollectors
+	for {
+		n := c.inflight.Load()
+		if n <= 0 {
+			return
+		}
+		if c.inflight.CompareAndSwap(n, n-1) {
+			return
+		}
 	}
-	defaultCollectors.mu.Unlock()
 }
 
 func InFlight() int64 {
-	defaultCollectors.mu.RLock()
-	defer defaultCollectors.mu.RUnlock()
-	return defaultCollectors.inflight
+	return defaultCollectors.inflight.Load()
 }
 
 // ObserveRequest records a completed client request.
@@ -326,6 +328,12 @@ func SetChannelHealth(channel, status string) {
 		return
 	}
 	c := defaultCollectors
+	c.mu.RLock()
+	unchanged := c.channelHealth[channel] == status
+	c.mu.RUnlock()
+	if unchanged {
+		return
+	}
 	c.mu.Lock()
 	c.channelHealth[channel] = status
 	c.mu.Unlock()
@@ -337,8 +345,15 @@ func SetCircuitBreakerState(channel, model, state string) {
 		return
 	}
 	c := defaultCollectors
+	key := circuitKey{channel: channel, model: model}
+	c.mu.RLock()
+	unchanged := c.circuitStates[key] == state
+	c.mu.RUnlock()
+	if unchanged {
+		return
+	}
 	c.mu.Lock()
-	c.circuitStates[circuitKey{channel: channel, model: model}] = state
+	c.circuitStates[key] = state
 	c.mu.Unlock()
 }
 
@@ -374,7 +389,7 @@ func GetSnapshot() Snapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	s := Snapshot{
-		InFlight:      c.inflight,
+		InFlight:      c.inflight.Load(),
 		ChannelHealth: make(map[string]string, len(c.channelHealth)),
 		CircuitStates: make(map[string]string, len(c.circuitStates)),
 		ConfigReloads: make(map[string]uint64, len(c.configReloads)),
@@ -478,7 +493,7 @@ func (c *Collectors) Write(w io.Writer) error {
 	c.mu.RLock()
 	// Copy under lock so rendering does not hold the lock.
 	start := c.start
-	inflight := c.inflight
+	inflight := c.inflight.Load()
 	requests := make(map[requestKey]uint64, len(c.requests))
 	for k, v := range c.requests {
 		requests[k] = v

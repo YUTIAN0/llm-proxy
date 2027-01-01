@@ -281,7 +281,8 @@ func shutdownServer(srv *http.Server, store *configStore, ready *atomic.Bool) {
 }
 
 func buildRouter(store *configStore, ready *atomic.Bool, persist *persistenceHandle) *gin.Engine {
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.Recovery())
 
 	// OpenAI compatible and Claude/Gemini relay handlers
 	r.POST("/v1/*path", relay.RelayHandler)
