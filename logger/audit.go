@@ -48,6 +48,7 @@ type AuditEntry struct {
 	IsStream                 bool           `json:"is_stream"`
 	StatusCode               int            `json:"status_code"`
 	Error                    string         `json:"error,omitempty"`
+	ResponseCache            string         `json:"response_cache,omitempty"`
 }
 
 var (

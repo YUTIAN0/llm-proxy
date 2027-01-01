@@ -374,6 +374,9 @@ func parseCacheControl(v any) *dto.CacheControl {
 	if t, ok := ccMap["type"].(string); ok && t != "" {
 		cc.Type = t
 	}
+	if ttl, ok := ccMap["ttl"].(string); ok && ttl != "" {
+		cc.TTL = ttl
+	}
 	return cc
 }
 
@@ -505,10 +508,7 @@ func (a *ClaudeToOpenAIAdaptor) convertTools(claudeTools []any) []dto.OpenAITool
 				}
 				// Preserve cache_control
 				if cc, ok := toolMap["cache_control"].(map[string]any); ok {
-					tool.CacheControl = &dto.CacheControl{Type: "ephemeral"}
-					if ccType, ok := cc["type"].(string); ok {
-						tool.CacheControl.Type = ccType
-					}
+					tool.CacheControl = parseCacheControl(cc)
 				}
 				tools = append(tools, tool)
 				continue
@@ -529,10 +529,7 @@ func (a *ClaudeToOpenAIAdaptor) convertTools(claudeTools []any) []dto.OpenAITool
 				}
 				// Preserve cache_control
 				if cc, ok := toolMap["cache_control"].(map[string]any); ok {
-					tool.CacheControl = &dto.CacheControl{Type: "ephemeral"}
-					if ccType, ok := cc["type"].(string); ok {
-						tool.CacheControl.Type = ccType
-					}
+					tool.CacheControl = parseCacheControl(cc)
 				}
 				tools = append(tools, tool)
 			}

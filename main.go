@@ -275,6 +275,7 @@ func shutdownServer(srv *http.Server, store *configStore, ready *atomic.Bool) {
 	}
 	channel.StopHealthChecker()
 	channel.StopStats()
+	relay.CloseResponseCache()
 	proxy.CloseIdleConnections()
 	log.Printf("server stopped")
 }
@@ -559,6 +560,59 @@ func buildAdminStats(ctx context.Context, cfg *config.Config, persist *persisten
 		"concurrency":      channel.ChannelConcurrencySnapshot(),
 		"stats":            statsSnapshot,
 		"api_key_quotas":   keys,
+		"response_cache":   relay.ResponseCacheSnapshot(ctx),
+		"prompt_cache":     buildPromptCacheStats(cfg, statsSnapshot),
+	}
+}
+
+func buildPromptCacheStats(cfg *config.Config, statsSnapshot map[string]any) gin.H {
+	resolved := config.PromptCacheConfig{}.Resolved()
+	if cfg != nil {
+		resolved = cfg.PromptCache.Resolved()
+	}
+	out := gin.H{
+		"enabled":         resolved.Enabled,
+		"ttl":             resolved.TTL,
+		"max_breakpoints": resolved.MaxBreakpoints,
+		"inject_system":   resolved.InjectSystem,
+		"inject_tools":    resolved.InjectTools,
+		"inject_messages": resolved.InjectMessages,
+	}
+	var inputTokens, cacheRead, cacheCreate5m, cacheCreate1h int64
+	if statsSnapshot != nil {
+		if keys, ok := statsSnapshot["keys"].([]map[string]any); ok {
+			for _, k := range keys {
+				inputTokens += anyInt64(k["input_tokens"])
+				cacheRead += anyInt64(k["cache_read_tokens"])
+				cacheCreate5m += anyInt64(k["cache_creation_5m_tokens"])
+				cacheCreate1h += anyInt64(k["cache_creation_1h_tokens"])
+			}
+		}
+	}
+	hitRate := 0.0
+	if inputTokens > 0 && cacheRead > 0 {
+		hitRate = float64(cacheRead) / float64(inputTokens)
+	}
+	out["cache_read_tokens"] = cacheRead
+	out["cache_creation_tokens"] = cacheCreate5m + cacheCreate1h
+	out["cache_creation_5m_tokens"] = cacheCreate5m
+	out["cache_creation_1h_tokens"] = cacheCreate1h
+	out["cache_hit_rate"] = hitRate
+	return out
+}
+
+func anyInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case int32:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
 	}
 }
 

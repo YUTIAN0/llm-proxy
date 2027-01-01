@@ -27,6 +27,8 @@ type Config struct {
 	Log             LogConfig             `yaml:"log"`
 	SensitiveFilter SensitiveFilterConfig `yaml:"sensitive_filter"`
 	Storage         StorageConfig         `yaml:"storage"`
+	ResponseCache   ResponseCacheConfig   `yaml:"response_cache"`
+	PromptCache     PromptCacheConfig     `yaml:"prompt_cache"`
 }
 
 type ServerConfig struct {
@@ -564,6 +566,12 @@ func (cfg *Config) Validate() error {
 		return err
 	}
 	if err := cfg.Storage.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.ResponseCache.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.PromptCache.Validate(); err != nil {
 		return err
 	}
 	return nil

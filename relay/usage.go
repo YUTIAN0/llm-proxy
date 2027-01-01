@@ -650,6 +650,8 @@ func recordChannelStats(info *RelayInfo, model string) {
 		OutputTokens:             info.OutputTokens,
 		CacheReadTokens:          info.CacheReadTokens,
 		CacheCreationTokens:      info.CacheCreationTokens,
+		CacheCreation5MTokens:    info.CacheCreation5MTokens,
+		CacheCreation1HTokens:    info.CacheCreation1HTokens,
 		ReasoningTokens:          info.ReasoningTokens,
 		InputAudioTokens:         info.InputAudioTokens,
 		InputImageTokens:         info.InputImageTokens,

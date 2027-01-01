@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,6 +146,46 @@ func TestMigrateIdempotent(t *testing.T) {
 	}
 }
 
+func TestMigrateFromV1AddsResponseCacheColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	raw, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	if _, err := raw.Exec(schemaMigrationsDDL); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	for _, stmt := range migrations[0].statements {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatalf("apply v1 migration: %v", err)
+		}
+	}
+	if _, err := raw.Exec("INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1)"); err != nil {
+		t.Fatalf("record v1: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy sqlite: %v", err)
+	}
+
+	store, err := Open(Options{Driver: "sqlite", DSN: path})
+	if err != nil {
+		t.Fatalf("open legacy store: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("migrate v1 to latest: %v", err)
+	}
+	entry := sampleEntry("legacy-1", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err := store.InsertAudits(ctx, []logger.AuditEntry{entry}); err != nil {
+		t.Fatalf("insert audit after migration: %v", err)
+	}
+	entries, total, err := store.QueryAudits(ctx, AuditFilter{})
+	if err != nil || total != 1 || len(entries) != 1 || entries[0].ResponseCache != "hit" {
+		t.Fatalf("query migrated audit: total=%d entries=%+v err=%v", total, entries, err)
+	}
+}
+
 func sampleEntry(id string, ts time.Time) logger.AuditEntry {
 	return logger.AuditEntry{
 		RequestID:                id,
@@ -187,6 +228,7 @@ func sampleEntry(id string, ts time.Time) logger.AuditEntry {
 		FirstTokenMS:             40,
 		IsStream:                 true,
 		StatusCode:               200,
+		ResponseCache:            "hit",
 	}
 }
 
@@ -420,6 +462,8 @@ func TestStatsSnapshot(t *testing.T) {
 	alice := keys[1]
 	if alice["requests"] != int64(3) || alice["input_tokens"] != int64(22) || alice["output_tokens"] != int64(12) ||
 		alice["cache_read_tokens"] != int64(3) || alice["cache_creation_tokens"] != int64(2) ||
+		alice["cache_creation_5m_tokens"] != int64(1) || alice["cache_creation_1h_tokens"] != int64(1) ||
+		alice["cache_hit_rate"] != float64(3)/float64(22) ||
 		alice["reasoning_tokens"] != int64(1) || alice["input_audio_tokens"] != int64(1) ||
 		alice["input_image_tokens"] != int64(2) || alice["input_text_tokens"] != int64(3) ||
 		alice["output_audio_tokens"] != int64(4) || alice["output_text_tokens"] != int64(5) ||

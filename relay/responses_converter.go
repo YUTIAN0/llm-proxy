@@ -22,10 +22,12 @@ func ResponsesRequestToChatRequest(req *dto.OpenAIResponsesRequest, thinkingLeve
 	}
 
 	chatReq := &dto.OpenAIChatRequest{
-		Model:       req.Model,
-		Stream:      req.Stream,
-		Temperature: req.Temperature,
-		TopP:        req.TopP,
+		Model:                req.Model,
+		Stream:               req.Stream,
+		Temperature:          req.Temperature,
+		TopP:                 req.TopP,
+		PromptCacheKey:       req.PromptCacheKey,
+		PromptCacheRetention: req.PromptCacheRetention,
 	}
 	if len(req.Text) > 0 {
 		chatReq.ResponseFormat = responsesTextToResponseFormat(req.Text)

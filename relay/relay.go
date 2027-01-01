@@ -32,6 +32,7 @@ var configPtr atomic.Pointer[config.Config]
 func SetConfig(cfg *config.Config) {
 	configPtr.Store(cfg)
 	sensitiveEnginePtr.Store(compileSensitiveEngine(cfg))
+	configureResponseCache(cfg)
 }
 
 func currentConfig() *config.Config {
@@ -313,6 +314,18 @@ func RelayHandler(c *gin.Context) {
 	if !cfg.Retry.Enabled {
 		candidates = candidates[:1]
 	}
+	if bodyModel != "" {
+		if info.OriginModel == "" {
+			info.OriginModel = bodyModel
+		}
+		if info.UpstreamModel == "" {
+			info.UpstreamModel = channel.ResolveModelAlias(bodyModel)
+		}
+	}
+	prepareResponseCache(c, info, cfg, body, bodyModel)
+	if lookupResponseCache(c, info) {
+		return
+	}
 	maxAttempts := cfg.Retry.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = 1
@@ -541,6 +554,18 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		return fmt.Errorf("failed to marshal upstream request: %w", err)
 	}
 
+	// Inject upstream prompt-cache hints for Claude Messages requests.
+	if info.UpstreamFormat == "claude" {
+		if pc := currentPromptCacheConfig(); pc.Enabled {
+			if updated, injected, cacheErr := applyPromptCacheToJSON(reqJSON, pc); cacheErr == nil {
+				reqJSON = updated
+				info.PromptCacheInjected += injected
+			} else {
+				debugLog("[PROMPT CACHE] injection failed: %v", cacheErr)
+			}
+		}
+	}
+
 	// Apply parameter override
 	if reqCfg := currentConfig(); reqCfg != nil && len(reqCfg.ParamOverride) > 0 {
 		reqBody := make(map[string]any)
@@ -653,6 +678,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		if info.InputTokens == 0 {
 			info.InputTokens = info.PreCountTokens
 		}
+		storeResponseCache(c, info, httpResp.StatusCode, "application/json", raw)
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)
 		recordChannelStats(info, info.OriginModel)
 		c.Data(httpResp.StatusCode, "application/json", raw)
@@ -666,6 +692,9 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	// Fallback to pre-counted tokens if upstream didn't return usage
 	if info.InputTokens == 0 {
 		info.InputTokens = info.PreCountTokens
+	}
+	if cacheBody, err := json.Marshal(result); err == nil {
+		storeResponseCache(c, info, httpResp.StatusCode, "application/json", cacheBody)
 	}
 
 	logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(startTime), nil)

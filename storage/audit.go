@@ -22,7 +22,7 @@ var auditColumns = []string{
 	"rejected_prediction_tokens", "tool_use_prompt_tokens", "cache_tokens_by_modality",
 	"thoughts_tokens_by_modality", "retry_count", "attempted_channels", "upstream_duration_ms",
 	"queue_duration_ms", "upstream_error_type", "upstream_error_code", "duration_ms",
-	"first_token_ms", "is_stream", "status_code", "error",
+	"first_token_ms", "is_stream", "status_code", "error", "response_cache",
 }
 
 var (
@@ -83,7 +83,7 @@ func auditArgs(e logger.AuditEntry) []any {
 		e.RejectedPredictionTokens, e.ToolUsePromptTokens, encodeIntMap(e.CacheTokensByModality),
 		encodeIntMap(e.ThoughtsTokensByModality), e.RetryCount, encodeStrings(e.AttemptedChannels),
 		e.UpstreamDurationMS, e.QueueDurationMS, e.UpstreamErrorType, e.UpstreamErrorCode,
-		e.Duration, e.FirstTokenMS, stream, e.StatusCode, e.Error,
+		e.Duration, e.FirstTokenMS, stream, e.StatusCode, e.Error, e.ResponseCache,
 	}
 }
 
@@ -304,7 +304,7 @@ func scanAudit(rows interface{ Scan(dest ...any) error }) (logger.AuditEntry, er
 		&e.RejectedPredictionTokens, &e.ToolUsePromptTokens, &cacheModalityJSON,
 		&thoughtsModalityJSON, &e.RetryCount, &attemptedChannelsJSON, &e.UpstreamDurationMS,
 		&e.QueueDurationMS, &e.UpstreamErrorType, &e.UpstreamErrorCode, &e.Duration,
-		&e.FirstTokenMS, &streamInt, &e.StatusCode, &e.Error,
+		&e.FirstTokenMS, &streamInt, &e.StatusCode, &e.Error, &e.ResponseCache,
 	); err != nil {
 		return logger.AuditEntry{}, err
 	}

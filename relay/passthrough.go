@@ -207,6 +207,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 		UpstreamFormat: "openai",
 		ClientIP:       c.ClientIP(),
 		UserAgent:      c.Request.UserAgent(),
+		IsStream:       c.GetHeader("Accept") == "text/event-stream" || c.GetHeader("Accept") == "text/event-stream, */*",
 		RequestID:      generateRequestID(),
 		StartTime:      startTime,
 	}
@@ -337,6 +338,18 @@ func RelayPassthroughHandler(c *gin.Context) {
 
 	if !cfg.Retry.Enabled {
 		candidates = candidates[:1]
+	}
+	if !info.IsStream {
+		var streamReq struct {
+			Stream bool `json:"stream"`
+		}
+		if json.Unmarshal(rawBody, &streamReq) == nil && streamReq.Stream {
+			info.IsStream = true
+		}
+	}
+	prepareResponseCache(c, info, cfg, rawBody, model)
+	if lookupResponseCache(c, info) {
+		return
 	}
 	maxAttempts := cfg.Retry.MaxAttempts
 	if maxAttempts <= 0 {
@@ -564,6 +577,7 @@ func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *Relay
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	storeResponseCache(c, info, resp.StatusCode, contentType, body)
 	c.Data(resp.StatusCode, contentType, body)
 	return nil
 }

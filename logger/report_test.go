@@ -83,6 +83,8 @@ func TestGenerateReport_CacheAndReasoningTokens(t *testing.T) {
 			OutTokens:                40,
 			CacheReadTokens:          100,
 			CacheCreationTokens:      50,
+			CacheCreation5MTokens:    30,
+			CacheCreation1HTokens:    20,
 			ReasoningTokens:          12,
 			InputAudioTokens:         5,
 			InputImageTokens:         6,
@@ -108,27 +110,38 @@ func TestGenerateReport_CacheAndReasoningTokens(t *testing.T) {
 			CacheCreationTokens: 0,
 			ReasoningTokens:     3,
 			StatusCode:          200,
+			ResponseCache:       "hit",
 		},
 	}
 
 	report := GenerateReport(entries)
-	if report.TotalCacheReadTokens != 110 || report.TotalCacheCreationTokens != 50 || report.TotalReasoningTokens != 15 {
+	if report.TotalCacheReadTokens != 110 || report.TotalCacheCreationTokens != 50 || report.TotalReasoningTokens != 15 ||
+		report.TotalCacheCreation5MTokens != 30 || report.TotalCacheCreation1HTokens != 20 ||
+		report.ResponseCacheHits != 1 || report.CacheHitRate != float64(110)/float64(180) {
 		t.Errorf("unexpected totals: %+v", report)
 	}
 	if len(report.ByAPIKey) != 1 || report.ByAPIKey[0].CacheReadTokens != 110 ||
-		report.ByAPIKey[0].CacheCreationTokens != 50 || report.ByAPIKey[0].ReasoningTokens != 15 {
+		report.ByAPIKey[0].CacheCreationTokens != 50 || report.ByAPIKey[0].ReasoningTokens != 15 ||
+		report.ByAPIKey[0].CacheCreation5MTokens != 30 || report.ByAPIKey[0].CacheCreation1HTokens != 20 ||
+		report.ByAPIKey[0].CacheHitRate != float64(110)/float64(180) {
 		t.Errorf("unexpected by-api-key stats: %+v", report.ByAPIKey)
 	}
 	if len(report.ByModel) != 1 || report.ByModel[0].CacheReadTokens != 110 ||
-		report.ByModel[0].CacheCreationTokens != 50 || report.ByModel[0].ReasoningTokens != 15 {
+		report.ByModel[0].CacheCreationTokens != 50 || report.ByModel[0].ReasoningTokens != 15 ||
+		report.ByModel[0].CacheCreation5MTokens != 30 || report.ByModel[0].CacheCreation1HTokens != 20 ||
+		report.ByModel[0].CacheHitRate != float64(110)/float64(180) {
 		t.Errorf("unexpected by-model stats: %+v", report.ByModel)
 	}
 	if len(report.ByChannel) != 1 || report.ByChannel[0].CacheReadTokens != 110 ||
-		report.ByChannel[0].CacheCreationTokens != 50 || report.ByChannel[0].ReasoningTokens != 15 {
+		report.ByChannel[0].CacheCreationTokens != 50 || report.ByChannel[0].ReasoningTokens != 15 ||
+		report.ByChannel[0].CacheCreation5MTokens != 30 || report.ByChannel[0].CacheCreation1HTokens != 20 ||
+		report.ByChannel[0].CacheHitRate != float64(110)/float64(180) {
 		t.Errorf("unexpected by-channel stats: %+v", report.ByChannel)
 	}
 	if len(report.ByHour) != 1 || report.ByHour[0].CacheReadTokens != 110 ||
-		report.ByHour[0].CacheCreationTokens != 50 || report.ByHour[0].ReasoningTokens != 15 {
+		report.ByHour[0].CacheCreationTokens != 50 || report.ByHour[0].ReasoningTokens != 15 ||
+		report.ByHour[0].CacheCreation5MTokens != 30 || report.ByHour[0].CacheCreation1HTokens != 20 ||
+		report.ByHour[0].CacheHitRate != float64(110)/float64(180) {
 		t.Errorf("unexpected by-hour stats: %+v", report.ByHour)
 	}
 	if report.InputAudioTokens != 5 || report.InputImageTokens != 6 || report.InputTextTokens != 149 ||
@@ -146,7 +159,8 @@ func TestGenerateReport_CacheAndReasoningTokens(t *testing.T) {
 
 	text := FormatReport(report)
 	for _, want := range []string{
-		"CacheRead=110", "CacheCreation=50", "Reasoning=15", "Cache Read", "Cache Write", "Reasoning",
+		"CacheRead=110", "CacheCreation=50", "CacheCreation5m=30", "CacheCreation1h=20", "Reasoning=15",
+		"Cache Read", "Cache Write", "Reasoning", "Prompt Cache Hit Rate:", "Response Cache Hits: 1", "Hit%",
 		"Token Details:", "InputAudio=5", "ToolUsePrompt=4", "Cache Tokens By Modality: IMAGE=20, TEXT=80",
 	} {
 		if !strings.Contains(text, want) {

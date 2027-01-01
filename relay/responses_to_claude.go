@@ -691,7 +691,7 @@ func ResponsesToClaudeRequest(req *dto.OpenAIResponsesRequest, thinkingLevel str
 						}
 					}
 					if len(parts) > 0 {
-						if len(parts) == 1 && parts[0]["type"] == "text" {
+						if len(parts) == 1 && parts[0]["type"] == "text" && parts[0]["cache_control"] == nil {
 							content = parts[0]["text"]
 						} else {
 							content = parts

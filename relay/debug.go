@@ -162,6 +162,12 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 	if info.UpstreamErrorCode != "" {
 		fields["error_code"] = info.UpstreamErrorCode
 	}
+	if info.ResponseCache != "" {
+		fields["response_cache"] = info.ResponseCache
+	}
+	if info.PromptCacheInjected > 0 {
+		fields["prompt_cache_injected"] = info.PromptCacheInjected
+	}
 
 	if info.IsStream {
 		fields["stream"] = true
@@ -228,6 +234,7 @@ func writeAuditLog(info *RelayInfo, adaptor Adaptor, statusCode int, duration ti
 		FirstTokenMS:             0,
 		IsStream:                 info.IsStream,
 		StatusCode:               statusCode,
+		ResponseCache:            info.ResponseCache,
 	}
 	if len(info.CacheTokensDetails) > 0 {
 		entry.CacheTokensByModality = make(map[string]int, len(info.CacheTokensDetails))

@@ -58,6 +58,9 @@ type RelayInfo struct {
 	UpstreamErrorCode      string
 	AuditWritten           bool
 	Sensitive              *sensitive.Session
+	ResponseCache          string // "", "hit", "miss", or "bypass"
+	PromptCacheInjected    int
+	responseCacheKey       string
 }
 
 // SSE event structs to maintain correct field order in JSON output.

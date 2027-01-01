@@ -312,6 +312,12 @@ var migrations = []struct {
 			)`,
 		},
 	},
+	{
+		version: 2,
+		statements: []string{
+			`ALTER TABLE request_audits ADD COLUMN response_cache TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }
 
 // Migrate applies embedded schema migrations in a transaction. PostgreSQL

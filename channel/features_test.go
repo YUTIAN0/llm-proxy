@@ -141,6 +141,8 @@ func TestRecordUsageCacheAndReasoningStats(t *testing.T) {
 		OutputTokens:             40,
 		CacheReadTokens:          100,
 		CacheCreationTokens:      50,
+		CacheCreation5MTokens:    30,
+		CacheCreation1HTokens:    20,
 		ReasoningTokens:          12,
 		InputAudioTokens:         5,
 		InputImageTokens:         6,
@@ -169,6 +171,8 @@ func TestRecordUsageCacheAndReasoningStats(t *testing.T) {
 	}
 	if key["input_tokens"] != int64(180) || key["output_tokens"] != int64(45) ||
 		key["cache_read_tokens"] != int64(100) || key["cache_creation_tokens"] != int64(50) ||
+		key["cache_creation_5m_tokens"] != int64(30) || key["cache_creation_1h_tokens"] != int64(20) ||
+		key["cache_hit_rate"] != float64(100)/float64(180) ||
 		key["reasoning_tokens"] != int64(12) {
 		t.Errorf("unexpected token totals: %v", key)
 	}
@@ -179,6 +183,8 @@ func TestRecordUsageCacheAndReasoningStats(t *testing.T) {
 	}
 	if model["input_tokens"] != int64(180) || model["output_tokens"] != int64(45) ||
 		model["cache_read_tokens"] != int64(100) || model["cache_creation_tokens"] != int64(50) ||
+		model["cache_creation_5m_tokens"] != int64(30) || model["cache_creation_1h_tokens"] != int64(20) ||
+		model["cache_hit_rate"] != float64(100)/float64(180) ||
 		model["reasoning_tokens"] != int64(12) {
 		t.Errorf("unexpected model token totals: %v", model)
 	}

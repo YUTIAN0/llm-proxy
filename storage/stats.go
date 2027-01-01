@@ -13,6 +13,8 @@ type persistentKeyStat struct {
 	outputTokens             int64
 	cacheReadTokens          int64
 	cacheCreationTokens      int64
+	cacheCreation5MTokens    int64
+	cacheCreation1HTokens    int64
 	reasoningTokens          int64
 	inputAudioTokens         int64
 	inputImageTokens         int64
@@ -41,7 +43,7 @@ func mergeIntMap64(dst map[string]int64, src map[string]int) map[string]int64 {
 }
 
 func (s *persistentKeyStat) addCounters(
-	in, out, cacheRead, cacheCreate, reasoning,
+	in, out, cacheRead, cacheCreate, cacheCreate5m, cacheCreate1h, reasoning,
 	inAudio, inImage, inText, outAudio, outText,
 	accepted, rejected, toolUse int64,
 ) {
@@ -50,6 +52,8 @@ func (s *persistentKeyStat) addCounters(
 	s.outputTokens += out
 	s.cacheReadTokens += cacheRead
 	s.cacheCreationTokens += cacheCreate
+	s.cacheCreation5MTokens += cacheCreate5m
+	s.cacheCreation1HTokens += cacheCreate1h
 	s.reasoningTokens += reasoning
 	s.inputAudioTokens += inAudio
 	s.inputImageTokens += inImage
@@ -75,6 +79,9 @@ func (s *persistentKeyStat) toMap(name string, includeModels bool) map[string]an
 		"output_tokens":               s.outputTokens,
 		"cache_read_tokens":           s.cacheReadTokens,
 		"cache_creation_tokens":       s.cacheCreationTokens,
+		"cache_creation_5m_tokens":    s.cacheCreation5MTokens,
+		"cache_creation_1h_tokens":    s.cacheCreation1HTokens,
+		"cache_hit_rate":              cacheHitRate(s.cacheReadTokens, s.inputTokens),
 		"reasoning_tokens":            s.reasoningTokens,
 		"input_audio_tokens":          s.inputAudioTokens,
 		"input_image_tokens":          s.inputImageTokens,
@@ -98,11 +105,19 @@ func (s *persistentKeyStat) toMap(name string, includeModels bool) map[string]an
 	return out
 }
 
+func cacheHitRate(read, input int64) float64 {
+	if read <= 0 || input <= 0 {
+		return 0
+	}
+	return float64(read) / float64(input)
+}
+
 // StatsSnapshot returns cumulative per-key/model usage derived from persisted
 // request audits, matching channel.StatsSnapshot's JSON shape.
 func (s *sqlStore) StatsSnapshot(ctx context.Context, uptimeSeconds int64) (map[string]any, error) {
 	query := `SELECT api_key_name, model,
-		in_tokens, out_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
+		in_tokens, out_tokens, cache_read_tokens, cache_creation_tokens,
+		cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_tokens,
 		input_audio_tokens, input_image_tokens, input_text_tokens, output_audio_tokens, output_text_tokens,
 		accepted_prediction_tokens, rejected_prediction_tokens, tool_use_prompt_tokens,
 		cache_tokens_by_modality, thoughts_tokens_by_modality
@@ -116,15 +131,15 @@ func (s *sqlStore) StatsSnapshot(ctx context.Context, uptimeSeconds int64) (map[
 	keyStats := make(map[string]*persistentKeyStat)
 	for rows.Next() {
 		var (
-			keyName, model                              string
-			in, out, cacheRead, cacheCreate, reasoning  int64
-			inAudio, inImage, inText, outAudio, outText int64
-			accepted, rejected, toolUse                 int64
-			cacheModJSON, thoughtsModJSON               string
+			keyName, model                                                           string
+			in, out, cacheRead, cacheCreate, cacheCreate5m, cacheCreate1h, reasoning int64
+			inAudio, inImage, inText, outAudio, outText                              int64
+			accepted, rejected, toolUse                                              int64
+			cacheModJSON, thoughtsModJSON                                            string
 		)
 		if err := rows.Scan(
 			&keyName, &model,
-			&in, &out, &cacheRead, &cacheCreate, &reasoning,
+			&in, &out, &cacheRead, &cacheCreate, &cacheCreate5m, &cacheCreate1h, &reasoning,
 			&inAudio, &inImage, &inText, &outAudio, &outText,
 			&accepted, &rejected, &toolUse,
 			&cacheModJSON, &thoughtsModJSON,
@@ -142,14 +157,14 @@ func (s *sqlStore) StatsSnapshot(ctx context.Context, uptimeSeconds int64) (map[
 			ks = &persistentKeyStat{models: make(map[string]*persistentKeyStat)}
 			keyStats[keyName] = ks
 		}
-		ks.addCounters(in, out, cacheRead, cacheCreate, reasoning,
+		ks.addCounters(in, out, cacheRead, cacheCreate, cacheCreate5m, cacheCreate1h, reasoning,
 			inAudio, inImage, inText, outAudio, outText, accepted, rejected, toolUse)
 		ms := ks.models[model]
 		if ms == nil {
 			ms = &persistentKeyStat{}
 			ks.models[model] = ms
 		}
-		ms.addCounters(in, out, cacheRead, cacheCreate, reasoning,
+		ms.addCounters(in, out, cacheRead, cacheCreate, cacheCreate5m, cacheCreate1h, reasoning,
 			inAudio, inImage, inText, outAudio, outText, accepted, rejected, toolUse)
 		if cacheModJSON != "" {
 			var m map[string]int

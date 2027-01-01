@@ -17,6 +17,8 @@ type ModelStat struct {
 	OutputTokens             int64
 	CacheReadTokens          int64
 	CacheCreationTokens      int64
+	CacheCreation5MTokens    int64
+	CacheCreation1HTokens    int64
 	ReasoningTokens          int64
 	InputAudioTokens         int64
 	InputImageTokens         int64
@@ -37,6 +39,8 @@ type KeyStat struct {
 	OutputTokens             int64
 	CacheReadTokens          int64
 	CacheCreationTokens      int64
+	CacheCreation5MTokens    int64
+	CacheCreation1HTokens    int64
 	ReasoningTokens          int64
 	InputAudioTokens         int64
 	InputImageTokens         int64
@@ -58,6 +62,8 @@ type UsageStats struct {
 	OutputTokens             int
 	CacheReadTokens          int
 	CacheCreationTokens      int
+	CacheCreation5MTokens    int
+	CacheCreation1HTokens    int
 	ReasoningTokens          int
 	InputAudioTokens         int
 	InputImageTokens         int
@@ -161,6 +167,9 @@ func StatsSnapshot() map[string]any {
 				"output_tokens":               ms.OutputTokens,
 				"cache_read_tokens":           ms.CacheReadTokens,
 				"cache_creation_tokens":       ms.CacheCreationTokens,
+				"cache_creation_5m_tokens":    ms.CacheCreation5MTokens,
+				"cache_creation_1h_tokens":    ms.CacheCreation1HTokens,
+				"cache_hit_rate":              cacheHitRate(ms.CacheReadTokens, ms.InputTokens),
 				"reasoning_tokens":            ms.ReasoningTokens,
 				"input_audio_tokens":          ms.InputAudioTokens,
 				"input_image_tokens":          ms.InputImageTokens,
@@ -181,6 +190,9 @@ func StatsSnapshot() map[string]any {
 			"output_tokens":               ks.OutputTokens,
 			"cache_read_tokens":           ks.CacheReadTokens,
 			"cache_creation_tokens":       ks.CacheCreationTokens,
+			"cache_creation_5m_tokens":    ks.CacheCreation5MTokens,
+			"cache_creation_1h_tokens":    ks.CacheCreation1HTokens,
+			"cache_hit_rate":              cacheHitRate(ks.CacheReadTokens, ks.InputTokens),
 			"reasoning_tokens":            ks.ReasoningTokens,
 			"input_audio_tokens":          ks.InputAudioTokens,
 			"input_image_tokens":          ks.InputImageTokens,
@@ -237,6 +249,13 @@ func RecordStats(keyName, model string, inputTokens, outputTokens int) {
 }
 
 // RecordUsage records normalized token usage and breakdowns for a key and model.
+func cacheHitRate(read, input int64) float64 {
+	if input <= 0 || read <= 0 {
+		return 0
+	}
+	return float64(read) / float64(input)
+}
+
 func RecordUsage(keyName, model string, usage UsageStats) {
 	sm := getStatsManager()
 	if sm == nil {
@@ -260,6 +279,8 @@ func RecordUsage(keyName, model string, usage UsageStats) {
 	stat.OutputTokens += int64(usage.OutputTokens)
 	stat.CacheReadTokens += int64(usage.CacheReadTokens)
 	stat.CacheCreationTokens += int64(usage.CacheCreationTokens)
+	stat.CacheCreation5MTokens += int64(usage.CacheCreation5MTokens)
+	stat.CacheCreation1HTokens += int64(usage.CacheCreation1HTokens)
 	stat.ReasoningTokens += int64(usage.ReasoningTokens)
 	stat.InputAudioTokens += int64(usage.InputAudioTokens)
 	stat.InputImageTokens += int64(usage.InputImageTokens)
@@ -282,6 +303,8 @@ func RecordUsage(keyName, model string, usage UsageStats) {
 	ms.OutputTokens += int64(usage.OutputTokens)
 	ms.CacheReadTokens += int64(usage.CacheReadTokens)
 	ms.CacheCreationTokens += int64(usage.CacheCreationTokens)
+	ms.CacheCreation5MTokens += int64(usage.CacheCreation5MTokens)
+	ms.CacheCreation1HTokens += int64(usage.CacheCreation1HTokens)
 	ms.ReasoningTokens += int64(usage.ReasoningTokens)
 	ms.InputAudioTokens += int64(usage.InputAudioTokens)
 	ms.InputImageTokens += int64(usage.InputImageTokens)

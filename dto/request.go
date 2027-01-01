@@ -28,29 +28,31 @@ type FunctionResponse struct {
 
 // OpenAIChatRequest represents an OpenAI chat completion request
 type OpenAIChatRequest struct {
-	Model               string          `json:"model"`
-	Messages            []OpenAIMessage `json:"messages"`
-	Temperature         *float64        `json:"temperature,omitempty"`
-	MaxTokens           *int            `json:"max_tokens,omitempty"`
-	MaxCompletionTokens *int            `json:"max_completion_tokens,omitempty"`
-	TopP                *float64        `json:"top_p,omitempty"`
-	TopK                *int            `json:"top_k,omitempty"`
-	N                   *int            `json:"n,omitempty"`
-	Stream              *bool           `json:"stream,omitempty"`
-	StreamOptions       *StreamOptions  `json:"stream_options,omitempty"`
-	Stop                interface{}     `json:"stop,omitempty"`
-	Tools               []OpenAITool    `json:"tools,omitempty"`
-	ToolChoice          interface{}     `json:"tool_choice,omitempty"`
-	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
-	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
-	ResponseFormat      any             `json:"response_format,omitempty"`
-	Logprobs            *bool           `json:"logprobs,omitempty"`
-	TopLogprobs         *int            `json:"top_logprobs,omitempty"`
-	Seed                *int64          `json:"seed,omitempty"`
-	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
-	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
-	User                string          `json:"user,omitempty"`
-	ServiceTier         string          `json:"service_tier,omitempty"`
+	Model                string          `json:"model"`
+	Messages             []OpenAIMessage `json:"messages"`
+	Temperature          *float64        `json:"temperature,omitempty"`
+	MaxTokens            *int            `json:"max_tokens,omitempty"`
+	MaxCompletionTokens  *int            `json:"max_completion_tokens,omitempty"`
+	TopP                 *float64        `json:"top_p,omitempty"`
+	TopK                 *int            `json:"top_k,omitempty"`
+	N                    *int            `json:"n,omitempty"`
+	Stream               *bool           `json:"stream,omitempty"`
+	StreamOptions        *StreamOptions  `json:"stream_options,omitempty"`
+	Stop                 interface{}     `json:"stop,omitempty"`
+	Tools                []OpenAITool    `json:"tools,omitempty"`
+	ToolChoice           interface{}     `json:"tool_choice,omitempty"`
+	ParallelToolCalls    *bool           `json:"parallel_tool_calls,omitempty"`
+	ReasoningEffort      string          `json:"reasoning_effort,omitempty"`
+	ResponseFormat       any             `json:"response_format,omitempty"`
+	Logprobs             *bool           `json:"logprobs,omitempty"`
+	TopLogprobs          *int            `json:"top_logprobs,omitempty"`
+	Seed                 *int64          `json:"seed,omitempty"`
+	FrequencyPenalty     *float64        `json:"frequency_penalty,omitempty"`
+	PresencePenalty      *float64        `json:"presence_penalty,omitempty"`
+	User                 string          `json:"user,omitempty"`
+	ServiceTier          string          `json:"service_tier,omitempty"`
+	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string          `json:"prompt_cache_retention,omitempty"`
 }
 
 // StreamOptions controls OpenAI streaming extensions.
@@ -76,6 +78,7 @@ type FunctionRequest struct {
 // CacheControl represents cache control settings
 type CacheControl struct {
 	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
 }
 
 // MediaContent represents multi-modal content
@@ -139,22 +142,24 @@ type Source struct {
 
 // OpenAIResponsesRequest represents an OpenAI Responses API request.
 type OpenAIResponsesRequest struct {
-	Model              string              `json:"model"`
-	Input              json.RawMessage     `json:"input,omitempty"`
-	Instructions       json.RawMessage     `json:"instructions,omitempty"`
-	Stream             *bool               `json:"stream,omitempty"`
-	Temperature        *float64            `json:"temperature,omitempty"`
-	TopP               *float64            `json:"top_p,omitempty"`
-	MaxOutputTokens    *int                `json:"max_output_tokens,omitempty"`
-	ToolChoice         json.RawMessage     `json:"tool_choice,omitempty"`
-	Tools              json.RawMessage     `json:"tools,omitempty"`
-	Text               json.RawMessage     `json:"text,omitempty"`
-	Reasoning          *ResponsesReasoning `json:"reasoning,omitempty"`
-	ParallelToolCalls  json.RawMessage     `json:"parallel_tool_calls,omitempty"`
-	Store              json.RawMessage     `json:"store,omitempty"`
-	Metadata           json.RawMessage     `json:"metadata,omitempty"`
-	User               json.RawMessage     `json:"user,omitempty"`
-	PreviousResponseID string              `json:"previous_response_id,omitempty"`
+	Model                string              `json:"model"`
+	Input                json.RawMessage     `json:"input,omitempty"`
+	Instructions         json.RawMessage     `json:"instructions,omitempty"`
+	Stream               *bool               `json:"stream,omitempty"`
+	Temperature          *float64            `json:"temperature,omitempty"`
+	TopP                 *float64            `json:"top_p,omitempty"`
+	MaxOutputTokens      *int                `json:"max_output_tokens,omitempty"`
+	ToolChoice           json.RawMessage     `json:"tool_choice,omitempty"`
+	Tools                json.RawMessage     `json:"tools,omitempty"`
+	Text                 json.RawMessage     `json:"text,omitempty"`
+	Reasoning            *ResponsesReasoning `json:"reasoning,omitempty"`
+	ParallelToolCalls    json.RawMessage     `json:"parallel_tool_calls,omitempty"`
+	Store                json.RawMessage     `json:"store,omitempty"`
+	Metadata             json.RawMessage     `json:"metadata,omitempty"`
+	User                 json.RawMessage     `json:"user,omitempty"`
+	PreviousResponseID   string              `json:"previous_response_id,omitempty"`
+	PromptCacheKey       string              `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string              `json:"prompt_cache_retention,omitempty"`
 }
 
 // ResponsesReasoning controls reasoning for Responses API.

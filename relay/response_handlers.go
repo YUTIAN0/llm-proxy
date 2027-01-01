@@ -105,6 +105,8 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses"
 	info.UpstreamFormat = "responses"
+	info.OriginModel = bodyModel
+	info.UpstreamModel = channel.ResolveModelAlias(bodyModel)
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
@@ -193,19 +195,29 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	if err != nil {
 		return err
 	}
+	contentType := httpResp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/json"
+	}
 	var result any
 	if json.Unmarshal(bodyBytes, &result) == nil {
 		if r, ok := result.(map[string]any); ok {
 			applyUsageFromResponseMap(&info.TokenUsage, r)
 		}
+		cacheBody := bodyBytes
+		if marshaled, marshalErr := json.Marshal(result); marshalErr == nil {
+			cacheBody = marshaled
+		}
+		storeResponseCache(c, info, httpResp.StatusCode, contentType, cacheBody)
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, result)
 		logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(info.StartTime), nil)
 		return nil
 	}
 	// Fallback: return raw body
+	storeResponseCache(c, info, httpResp.StatusCode, contentType, bodyBytes)
 	recordChannelStats(info, info.OriginModel)
-	c.Data(httpResp.StatusCode, "application/json", bodyBytes)
+	c.Data(httpResp.StatusCode, contentType, bodyBytes)
 	logRelayResponse(info, adaptor, httpResp.StatusCode, time.Since(info.StartTime), nil)
 	return nil
 }
@@ -295,6 +307,8 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	info.CustomHeaders = ch.Headers
 	info.Format = "responses_compact"
 	info.UpstreamFormat = "responses_compact"
+	info.OriginModel = bodyModel
+	info.UpstreamModel = channel.ResolveModelAlias(bodyModel)
 
 	convertedReq, err := adaptor.ConvertRequest(c, info, body)
 	if err != nil {
@@ -343,6 +357,9 @@ func doCompactPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *conf
 	result, err := adaptor.DoResponse(c, httpResp, info)
 	if err != nil {
 		return err
+	}
+	if cacheBody, err := json.Marshal(result); err == nil {
+		storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
 	}
 	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, result)
@@ -463,6 +480,9 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	// Extract usage
 	applyResponsesUsage(&info.TokenUsage, compactResp.Usage)
 
+	if cacheBody, err := json.Marshal(compactResp); err == nil {
+		storeResponseCache(c, info, http.StatusOK, "application/json", cacheBody)
+	}
 	recordChannelStats(info, info.OriginModel)
 	c.JSON(http.StatusOK, compactResp)
 	logRelayResponse(info, &ResponsesCompactAdaptor{}, http.StatusOK, time.Since(info.StartTime), nil)
