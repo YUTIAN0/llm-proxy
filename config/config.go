@@ -62,7 +62,7 @@ type ChannelConfig struct {
 	Priority      int               `yaml:"priority"`       // higher priority channels are tried first
 	MaxConcurrent int               `yaml:"max_concurrent"` // max in-flight requests, 0 = unlimited
 	APIKeys       []string          `yaml:"api_keys"`       // optional upstream key pool (rotated with APIKey)
-	KeyCooldown   string            `yaml:"key_cooldown"`   // cooldown for a failed pool key, default "60s"
+	KeyCooldown   string            `yaml:"key_cooldown"`   // cooldown for a failed pool key, default "60s"; "0s" disables cooldown
 }
 
 // HeaderPolicyConfig controls agent-aware request filtering, blocking and
@@ -683,7 +683,7 @@ func (h *HeaderPolicyConfig) Validate() error {
 	default:
 		return fmt.Errorf("header_policy.default_action %q is not supported (use allow or deny)", h.DefaultAction)
 	}
-	if err := validateHeaderOps("header_policy", h.RemoveHeaders, h.SetHeaders, h.ReplaceHeaders, true); err != nil {
+	if err := validateHeaderOps("header_policy", h.RemoveHeaders, h.SetHeaders, h.ReplaceHeaders); err != nil {
 		return err
 	}
 	for i, rule := range h.Rules {
@@ -706,24 +706,20 @@ func (h *HeaderPolicyConfig) Validate() error {
 				return fmt.Errorf("%s: invalid %s %q", prefix, name, v)
 			}
 		}
-		if err := validateHeaderOps(prefix, rule.RemoveHeaders, rule.SetHeaders, rule.ReplaceHeaders, false); err != nil {
+		if err := validateHeaderOps(prefix, rule.RemoveHeaders, rule.SetHeaders, rule.ReplaceHeaders); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateHeaderOps(prefix string, remove []string, set map[string]string, replace []HeaderReplaceConfig, allowGlobRemove bool) error {
+func validateHeaderOps(prefix string, remove []string, set map[string]string, replace []HeaderReplaceConfig) error {
 	for i, name := range remove {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			return fmt.Errorf("%s.remove_headers[%d]: header name is required", prefix, i)
 		}
-		if allowGlobRemove {
-			if !headerGlobPattern.MatchString(name) {
-				return fmt.Errorf("%s.remove_headers[%d]: invalid header pattern %q", prefix, i, name)
-			}
-		} else if !headerGlobPattern.MatchString(name) {
+		if !headerGlobPattern.MatchString(name) {
 			return fmt.Errorf("%s.remove_headers[%d]: invalid header pattern %q", prefix, i, name)
 		}
 	}

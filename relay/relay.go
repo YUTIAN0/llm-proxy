@@ -361,16 +361,7 @@ func RelayHandler(c *gin.Context) {
 		return
 	}
 
-	attemptModels := []string{bodyModel}
-	seenModels := map[string]bool{bodyModel: true}
-	for _, fm := range fallbackModelsFor(cfg, bodyModel) {
-		fm = strings.TrimSpace(fm)
-		if fm == "" || seenModels[fm] {
-			continue
-		}
-		seenModels[fm] = true
-		attemptModels = append(attemptModels, fm)
-	}
+	attemptModels := buildAttemptModels(cfg, akConfig, bodyModel, info.RequestID)
 	maxAttemptsCfg := cfg.Retry.MaxAttempts
 	if maxAttemptsCfg <= 0 {
 		maxAttemptsCfg = 1
@@ -383,6 +374,7 @@ func RelayHandler(c *gin.Context) {
 			if isContextCanceled(c) {
 				return
 			}
+			info.moreFallbackModels = modelIdx < len(attemptModels)-1
 			if modelIdx > 0 {
 				info.UpstreamModelOverride = planModel
 				info.UpstreamModel = resolveUpstreamModel(info, bodyModel)
@@ -546,7 +538,7 @@ func RelayHandler(c *gin.Context) {
 			c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
 		}
 	}
-	if info.responseCacheKey != "" && (info.Sensitive == nil || !info.Sensitive.ResponseActive()) {
+	if responseCacheWritable(info) && (info.Sensitive == nil || !info.Sensitive.ResponseActive()) {
 		runWithResponseCacheSingleflight(c, info, execute)
 		return
 	}
@@ -670,7 +662,7 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 	wrapStreamIdleTimeout(httpResp, info)
 
 	// Pooled keys: rotate on key-specific upstream failures before normal retry.
-	if shouldRotateUpstreamKey(ch, httpResp.StatusCode) {
+	if shouldRotateUpstreamKey(info, ch, httpResp.StatusCode) {
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
 		httpResp.Body.Close()
@@ -696,10 +688,13 @@ func sendAndHandleRequestWithAdaptor(c *gin.Context, path string, mode int, info
 		httpResp.Body.Close()
 		recordUpstreamErrorBody(info, bodyBytes)
 		errMsg := truncateStr(string(bodyBytes), 500)
-		if hasModelFallback(info.OriginModel) {
+		if info.moreFallbackModels {
 			logger.Request(info.RequestID).Warn("upstream error, trying fallback model",
 				logger.Fields{"status": httpResp.StatusCode, "model": info.OriginModel})
 			return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+		}
+		if ra := httpResp.Header.Get("Retry-After"); ra != "" {
+			c.Header("Retry-After", ra)
 		}
 		logger.Request(info.RequestID).Error("upstream error",
 			logger.Fields{"status": httpResp.StatusCode, "code": logger.CodeRelayUpstreamError, "error": info.redactLog(errMsg)})

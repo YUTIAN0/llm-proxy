@@ -3,6 +3,7 @@ package metrics
 import (
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,4 +44,24 @@ func TestDimensionMetricsExpositionAndReset(t *testing.T) {
 	if strings.Contains(w2.Body.String(), `llm_proxy_model_requests_total{model="gpt-4o"`) {
 		t.Fatalf("dimension metrics not reset:\n%s", w2.Body.String())
 	}
+}
+
+func TestDimensionMetricsConcurrentScrape(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 4000; i++ {
+				ObserveModelRequest("gpt-4o", "primary", 200, time.Duration(i)*time.Microsecond, "")
+			}
+		}()
+	}
+	for i := 0; i < 100; i++ {
+		w := httptest.NewRecorder()
+		Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	}
+	wg.Wait()
 }

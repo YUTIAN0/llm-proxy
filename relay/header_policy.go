@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -118,10 +119,18 @@ func compileHeaderOps(remove []string, set map[string]string, replace []config.H
 			ops = append(ops, headerOp{kind: headerOpRemove, header: name})
 		}
 	}
-	for name, value := range set {
-		name = strings.TrimSpace(name)
-		if name != "" {
-			ops = append(ops, headerOp{kind: headerOpSet, header: name, value: value})
+	if len(set) > 0 {
+		names := make([]string, 0, len(set))
+		for name := range set {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			value := set[name]
+			name = strings.TrimSpace(name)
+			if name != "" {
+				ops = append(ops, headerOp{kind: headerOpSet, header: name, value: value})
+			}
 		}
 	}
 	for _, rep := range replace {
@@ -338,6 +347,30 @@ func (ops headerOps) apply(h http.Header) {
 			}
 		}
 	}
+}
+
+// cacheFingerprint returns a deterministic representation of the applied
+// header operations so response cache keys change when policy effects change.
+func (ops headerOps) cacheFingerprint() string {
+	if len(ops) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, op := range ops {
+		b.WriteString(strconv.Itoa(int(op.kind)))
+		b.WriteByte('\x1f')
+		b.WriteString(strings.ToLower(op.header))
+		b.WriteByte('\x1f')
+		b.WriteString(op.value)
+		b.WriteByte('\x1f')
+		if op.pattern != nil {
+			b.WriteString(op.pattern.String())
+		}
+		b.WriteByte('\x1f')
+		b.WriteString(op.replacement)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func globMatchHeader(pattern, name string) bool {

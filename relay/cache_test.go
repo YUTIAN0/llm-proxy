@@ -772,6 +772,72 @@ func BenchmarkResponseCacheHTTPMissUniqueBody(b *testing.B) {
 	}
 }
 
+func TestResponseCacheIsolatesAgentAndHeaderPolicy(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(openAIChatResponse("ua=" + r.Header.Get("User-Agent"))))
+	}))
+	defer upstream.Close()
+
+	setupCacheRelay(t, upstream.URL, func(cfg *config.Config) {
+		cfg.ResponseCache = config.ResponseCacheConfig{
+			Enabled:       true,
+			TTL:           "1m",
+			MaxEntries:    10,
+			MaxEntryBytes: 1 << 20,
+			MaxTotalBytes: 1 << 20,
+			Backend:       "memory",
+		}
+	})
+	router := gin.New()
+	router.POST("/v1/*path", RelayHandler)
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"agent cache"}]}`
+
+	w1 := postRelay(router, "/v1/chat/completions", body, map[string]string{"User-Agent": "agent-a/1.0"})
+	if w1.Code != http.StatusOK || w1.Header().Get("X-Response-Cache") != "MISS" {
+		t.Fatalf("agent-a first: status=%d header=%q body=%s", w1.Code, w1.Header().Get("X-Response-Cache"), w1.Body.String())
+	}
+	w2 := postRelay(router, "/v1/chat/completions", body, map[string]string{"User-Agent": "agent-b/1.0"})
+	if w2.Code != http.StatusOK || w2.Header().Get("X-Response-Cache") != "MISS" {
+		t.Fatalf("agent-b first: status=%d header=%q body=%s", w2.Code, w2.Header().Get("X-Response-Cache"), w2.Body.String())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls=%d, want 2 isolated agent entries", calls.Load())
+	}
+	if w1.Body.String() == w2.Body.String() {
+		t.Fatalf("different agents shared cached response: %q", w1.Body.String())
+	}
+	w3 := postRelay(router, "/v1/chat/completions", body, map[string]string{"User-Agent": "agent-a/1.0"})
+	if w3.Code != http.StatusOK || w3.Header().Get("X-Response-Cache") != "HIT" {
+		t.Fatalf("agent-a repeat: status=%d header=%q", w3.Code, w3.Header().Get("X-Response-Cache"))
+	}
+	if calls.Load() != 2 || w3.Body.String() != w1.Body.String() {
+		t.Fatalf("agent-a repeat calls=%d body=%q want %q", calls.Load(), w3.Body.String(), w1.Body.String())
+	}
+
+	// Header policy operations also participate in the cache key.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "agent-a/1.0")
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = req
+	infoA := &RelayInfo{
+		AgentType:    "agent-a",
+		AgentVersion: "1.0",
+		headerOps:    compileHeaderOps(nil, map[string]string{"X-Policy": "a"}, nil),
+	}
+	infoB := &RelayInfo{
+		AgentType:    "agent-a",
+		AgentVersion: "1.0",
+		headerOps:    compileHeaderOps(nil, map[string]string{"X-Policy": "b"}, nil),
+	}
+	if buildResponseCacheKey(c, infoA, []byte(body), "gpt-4o") == buildResponseCacheKey(c, infoB, []byte(body), "gpt-4o") {
+		t.Fatal("header policy differences did not change response cache key")
+	}
+}
+
 func BenchmarkApplyPromptCacheToJSON(b *testing.B) {
 	raw := []byte(`{
 		"model":"claude-3-5-sonnet-20241022",

@@ -120,19 +120,38 @@ func fallbackModelsFor(cfg *config.Config, model string) []string {
 	return out
 }
 
-func hasModelFallback(model string) bool {
-	cfg := currentConfig()
-	if cfg == nil || len(cfg.FallbackModels) == 0 {
-		return false
+// buildAttemptModels returns the primary model followed by configured fallback
+// models allowed for the API key. Denied fallback models are skipped so a
+// fallback attempt can never bypass API key model restrictions.
+func buildAttemptModels(cfg *config.Config, ak *config.APIKeyConfig, originModel, requestID string) []string {
+	attemptModels := []string{originModel}
+	seenModels := map[string]bool{originModel: true}
+	for _, fm := range fallbackModelsFor(cfg, originModel) {
+		fm = strings.TrimSpace(fm)
+		if fm == "" || seenModels[fm] {
+			continue
+		}
+		seenModels[fm] = true
+		if ak != nil {
+			if err := channel.CheckAPIKeyModelPermission(ak, fm); err != nil {
+				logger.Request(requestID).Warn("fallback model rejected by API key policy",
+					logger.Fields{"model": originModel, "fallback_model": fm, "error": err.Error()})
+				continue
+			}
+		}
+		attemptModels = append(attemptModels, fm)
 	}
-	if len(fallbackModelsFor(cfg, model)) > 0 {
-		return true
-	}
-	return false
+	return attemptModels
 }
 
-func shouldRotateUpstreamKey(ch *config.ChannelConfig, status int) bool {
-	return ch != nil && len(channel.EffectiveChannelKeys(ch)) > 1 && channel.ShouldCoolDownKey(status)
+func shouldRotateUpstreamKey(info *RelayInfo, ch *config.ChannelConfig, status int) bool {
+	if ch == nil || len(channel.EffectiveChannelKeys(ch)) <= 1 || !channel.ShouldCoolDownKey(status) {
+		return false
+	}
+	if info != nil && info.keyPoolRotationChecked && !info.keyPoolCanRotate {
+		return false
+	}
+	return true
 }
 
 // runChannelAttemptWithKeys executes fn for a channel, rotating through the
@@ -157,21 +176,26 @@ func runChannelAttemptWithKeys(c *gin.Context, info *RelayInfo, ch *config.Chann
 		}
 		info.APIKey = key
 		info.LastUpstreamStatusCode = 0
+		info.keyPoolRotationChecked = true
+		info.keyPoolCanRotate = totalKeys > 1 && channel.AvailableKeyCountExcluding(ch.Name, excluded) > 1
 		err := fn()
 		status := info.LastUpstreamStatusCode
-		if totalKeys > 1 && channel.ShouldCoolDownKey(status) && err != nil && !c.Writer.Written() {
+		if err != nil && status > 0 && channel.ShouldCoolDownKey(status) {
 			channel.MarkChannelKeyFailure(ch.Name, key, 0)
-			excluded[key] = true
-			if len(excluded) < totalKeys {
-				info.RetryCount++
-				reason := "key_" + strconv.Itoa(status)
-				metrics.RecordRetry(ch.Name, reason)
-				metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
-				logger.Request(info.RequestID).Warn("upstream key failure, rotating key",
-					logger.Fields{"channel": ch.Name, "status": status, "tried": len(excluded)})
-				lastErr = err
-				continue
+			if info.keyPoolCanRotate && totalKeys > 1 && len(excluded) < totalKeys && !c.Writer.Written() {
+				excluded[key] = true
+				if len(excluded) < totalKeys {
+					info.RetryCount++
+					reason := "key_" + strconv.Itoa(status)
+					metrics.RecordRetry(ch.Name, reason)
+					metrics.RecordModelRetry(info.OriginModel, ch.Name, reason)
+					logger.Request(info.RequestID).Warn("upstream key failure, rotating key",
+						logger.Fields{"channel": ch.Name, "status": status, "tried": len(excluded)})
+					lastErr = err
+					continue
+				}
 			}
+			return err
 		}
 		if err == nil && status < 400 {
 			channel.MarkChannelKeySuccess(ch.Name, key)

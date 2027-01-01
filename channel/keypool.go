@@ -104,18 +104,19 @@ func initChannelKeyPools(channels []config.ChannelConfig) {
 	keyPoolState.pools = next
 }
 
-func keyPoolFor(channelName string) *keyPool {
+// withKeyPool runs fn with the channel's current key pool. manager.mu is
+// always acquired before keyPoolState.mu, matching Init's lock order, so
+// reloads cannot deadlock with pool operations or resurrect stale pools.
+func withKeyPool(channelName string, fn func(*keyPool)) bool {
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
 	keyPoolState.mu.Lock()
 	defer keyPoolState.mu.Unlock()
 	pool := keyPoolState.pools[channelName]
 	if pool == nil {
-		// Fall back to the manager's channel configuration so callers that run
-		// before Init (or for dynamically added channels) still work.
-		manager.mu.RLock()
 		ch := manager.channels[channelName]
-		manager.mu.RUnlock()
 		if ch == nil {
-			return nil
+			return false
 		}
 		pool = &keyPool{
 			keys:     EffectiveChannelKeys(ch),
@@ -124,7 +125,8 @@ func keyPoolFor(channelName string) *keyPool {
 		}
 		keyPoolState.pools[channelName] = pool
 	}
-	return pool
+	fn(pool)
+	return true
 }
 
 // AcquireChannelKey selects the next non-cooled key for a channel using
@@ -136,87 +138,102 @@ func AcquireChannelKey(channelName string) (key string, wait time.Duration, ok b
 }
 
 // AcquireChannelKeyExcluding selects the next available key not present in
-// excluded. It returns ok=false only when the channel has no keys at all.
-func AcquireChannelKeyExcluding(channelName string, excluded map[string]bool) (string, time.Duration, bool) {
-	pool := keyPoolFor(channelName)
-	if pool == nil || len(pool.keys) == 0 {
-		return "", 0, false
-	}
-	keyPoolState.mu.Lock()
-	defer keyPoolState.mu.Unlock()
-	now := time.Now()
-	n := len(pool.keys)
-	start := int(pool.next % uint64(n))
-	// First pass: pick a non-excluded, non-cooled key.
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		k := pool.keys[idx]
-		if excluded != nil && excluded[k] {
-			continue
+// excluded. It returns ok=false when the channel has no keys or every key is
+// excluded.
+func AcquireChannelKeyExcluding(channelName string, excluded map[string]bool) (key string, wait time.Duration, ok bool) {
+	withKeyPool(channelName, func(pool *keyPool) {
+		if len(pool.keys) == 0 {
+			return
 		}
-		if until, cooled := pool.failed[k]; cooled && now.Before(until) {
-			continue
+		now := time.Now()
+		n := len(pool.keys)
+		start := int(pool.next % uint64(n))
+		// First pass: pick a non-excluded, non-cooled key.
+		for i := 0; i < n; i++ {
+			idx := (start + i) % n
+			k := pool.keys[idx]
+			if excluded != nil && excluded[k] {
+				continue
+			}
+			if until, cooled := pool.failed[k]; cooled && now.Before(until) {
+				continue
+			}
+			pool.next = uint64(idx + 1)
+			key, wait, ok = k, 0, true
+			return
 		}
-		pool.next = uint64(idx + 1)
-		return k, 0, true
-	}
-	// Nothing immediately available. Find the excluded key whose cooldown ends
-	// soonest so the caller can report a useful wait or try it as last resort.
-	bestIdx := -1
-	var bestUntil time.Time
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		k := pool.keys[idx]
-		if excluded != nil && excluded[k] {
-			continue
+		// Nothing immediately available. Find the excluded key whose cooldown ends
+		// soonest so the caller can report a useful wait or try it as last resort.
+		bestIdx := -1
+		var bestUntil time.Time
+		for i := 0; i < n; i++ {
+			idx := (start + i) % n
+			k := pool.keys[idx]
+			if excluded != nil && excluded[k] {
+				continue
+			}
+			until, cooled := pool.failed[k]
+			if !cooled {
+				until = now
+			}
+			if bestIdx == -1 || until.Before(bestUntil) {
+				bestIdx = idx
+				bestUntil = until
+			}
 		}
-		until, cooled := pool.failed[k]
-		if !cooled {
-			until = now
+		if bestIdx == -1 {
+			return
 		}
-		if bestIdx == -1 || until.Before(bestUntil) {
-			bestIdx = idx
-			bestUntil = until
+		keyWait := bestUntil.Sub(now)
+		if keyWait < 0 {
+			keyWait = 0
 		}
-	}
-	if bestIdx == -1 {
-		return "", 0, false
-	}
-	wait := bestUntil.Sub(now)
-	if wait < 0 {
-		wait = 0
-	}
-	pool.next = uint64(bestIdx + 1)
-	return pool.keys[bestIdx], wait, true
+		pool.next = uint64(bestIdx + 1)
+		key, wait, ok = pool.keys[bestIdx], keyWait, true
+	})
+	return key, wait, ok
+}
+
+// AvailableKeyCountExcluding returns how many untried keys are currently out of
+// cooldown for a channel.
+func AvailableKeyCountExcluding(channelName string, excluded map[string]bool) int {
+	count := 0
+	withKeyPool(channelName, func(pool *keyPool) {
+		now := time.Now()
+		for _, k := range pool.keys {
+			if excluded != nil && excluded[k] {
+				continue
+			}
+			if until, cooled := pool.failed[k]; cooled && now.Before(until) {
+				continue
+			}
+			count++
+		}
+	})
+	return count
 }
 
 // MarkChannelKeyFailure cools down a key after an auth/rate-limit failure.
-// A non-positive cooldown uses the channel's configured key_cooldown.
+// A non-positive cooldown uses the channel's configured key_cooldown; a
+// configured cooldown of zero disables cooling for that channel.
 func MarkChannelKeyFailure(channelName, key string, cooldown time.Duration) {
-	pool := keyPoolFor(channelName)
-	if pool == nil {
-		return
-	}
-	keyPoolState.mu.Lock()
-	defer keyPoolState.mu.Unlock()
-	if cooldown <= 0 {
-		cooldown = pool.cooldown
-	}
-	if cooldown <= 0 {
-		cooldown = defaultKeyCooldown
-	}
-	pool.failed[key] = time.Now().Add(cooldown)
+	withKeyPool(channelName, func(pool *keyPool) {
+		if cooldown <= 0 {
+			if pool.cooldown <= 0 {
+				delete(pool.failed, key)
+				return
+			}
+			cooldown = pool.cooldown
+		}
+		pool.failed[key] = time.Now().Add(cooldown)
+	})
 }
 
 // MarkChannelKeySuccess clears a key's cooldown after a successful request.
 func MarkChannelKeySuccess(channelName, key string) {
-	pool := keyPoolFor(channelName)
-	if pool == nil {
-		return
-	}
-	keyPoolState.mu.Lock()
-	defer keyPoolState.mu.Unlock()
-	delete(pool.failed, key)
+	withKeyPool(channelName, func(pool *keyPool) {
+		delete(pool.failed, key)
+	})
 }
 
 // ChannelKeyPoolSnapshot returns per-channel pool counts without exposing key
@@ -227,9 +244,14 @@ func ChannelKeyPoolSnapshot() map[string]map[string]any {
 	now := time.Now()
 	result := make(map[string]map[string]any, len(keyPoolState.pools))
 	for name, pool := range keyPoolState.pools {
+		total := 0
 		cooled := 0
 		var nextExpiry time.Time
 		for _, k := range pool.keys {
+			if k == "" {
+				continue
+			}
+			total++
 			if until, ok := pool.failed[k]; ok && now.Before(until) {
 				cooled++
 				if nextExpiry.IsZero() || until.Before(nextExpiry) {
@@ -238,8 +260,8 @@ func ChannelKeyPoolSnapshot() map[string]map[string]any {
 			}
 		}
 		entry := map[string]any{
-			"keys":      len(pool.keys),
-			"available": len(pool.keys) - cooled,
+			"keys":      total,
+			"available": total - cooled,
 			"cooled":    cooled,
 		}
 		if cooled > 0 {

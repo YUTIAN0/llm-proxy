@@ -83,6 +83,77 @@ func TestChannelKeyPoolRotationOnAuthAndRateLimit(t *testing.T) {
 	}
 }
 
+func TestChannelKeyPoolAllKeysFailPreservesUpstreamError(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		body       string
+		status     int
+		retryAfter string
+	}{
+		{
+			name:       "chat 429",
+			path:       "/v1/chat/completions",
+			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			status:     http.StatusTooManyRequests,
+			retryAfter: "17",
+		},
+		{
+			name:   "chat 401",
+			path:   "/v1/chat/completions",
+			body:   `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			status: http.StatusUnauthorized,
+		},
+		{
+			name:       "embeddings 429",
+			path:       "/v1/embeddings",
+			body:       `{"model":"m","input":"hi"}`,
+			status:     http.StatusTooManyRequests,
+			retryAfter: "9",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":{"message":"all keys exhausted"}}`))
+			}))
+			defer upstream.Close()
+
+			cfg := &config.Config{
+				DefaultChannel: "pool",
+				Channels: []config.ChannelConfig{{
+					Name:    "pool",
+					APIKey:  "key-1",
+					APIKeys: []string{"key-2"},
+					BaseURL: upstream.URL,
+					Format:  "openai",
+					Models:  []string{"m"},
+				}},
+				Retry: config.RetryConfig{Enabled: false},
+			}
+			router := setupFeatureRouter(t, cfg)
+			w := doFeatureRequest(router, http.MethodPost, tc.path, tc.body, "")
+			if w.Code != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", w.Code, w.Body.String(), tc.status)
+			}
+			if tc.retryAfter != "" && w.Header().Get("Retry-After") != tc.retryAfter {
+				t.Fatalf("Retry-After=%q, want %q", w.Header().Get("Retry-After"), tc.retryAfter)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("upstream calls=%d, want 2 keys tried", calls.Load())
+			}
+		})
+	}
+}
+
 func TestHeaderPolicyAgentDetectionUnit(t *testing.T) {
 	h := http.Header{}
 	h.Set("User-Agent", "claude-cli/2.1.0 (external, cli)")

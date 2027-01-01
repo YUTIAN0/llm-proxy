@@ -80,6 +80,88 @@ func TestModelFallbackMapping(t *testing.T) {
 	}
 }
 
+func TestFallbackModelRespectsAPIKeyPermissions(t *testing.T) {
+	var fallbackCalls atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"primary down","type":"server_error"}}`))
+	}))
+	defer primary.Close()
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(openAIChatResponse("fallback-should-not-run")))
+	}))
+	defer secondary.Close()
+
+	cfg := &config.Config{
+		DefaultChannel: "primary",
+		Channels: []config.ChannelConfig{
+			{Name: "primary", BaseURL: primary.URL, Format: "openai", Models: []string{"primary-model"}, Priority: 10},
+			{Name: "secondary", BaseURL: secondary.URL, Format: "openai", Models: []string{"fallback-model"}, Priority: 1},
+		},
+		FallbackModels: map[string][]string{"primary-model": {"fallback-model"}},
+		APIKeys: []config.APIKeyConfig{
+			{Key: "sk-allowed", Name: "allowed", Allowed: []string{"primary-model"}},
+			{Key: "sk-denied", Name: "denied", Denied: []string{"fallback-model"}},
+		},
+		Retry: config.RetryConfig{Enabled: false},
+	}
+	router := setupFeatureRouter(t, cfg)
+	body := `{"model":"primary-model","messages":[{"role":"user","content":"hi"}]}`
+	for _, key := range []string{"sk-allowed", "sk-denied"} {
+		fallbackCalls.Store(0)
+		w := doFeatureRequest(router, http.MethodPost, "/v1/chat/completions", body, key)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("key %s: status=%d body=%s, want forwarded 500", key, w.Code, w.Body.String())
+		}
+		if fallbackCalls.Load() != 0 {
+			t.Fatalf("key %s reached denied fallback model %d times", key, fallbackCalls.Load())
+		}
+	}
+}
+
+func TestPassthroughFallbackRespectsAPIKeyPermissions(t *testing.T) {
+	var fallbackCalls atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"primary embed down"}}`))
+	}))
+	defer primary.Close()
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[],"model":"fallback-embed"}`))
+	}))
+	defer secondary.Close()
+
+	cfg := &config.Config{
+		DefaultChannel: "primary",
+		Channels: []config.ChannelConfig{
+			{Name: "primary", BaseURL: primary.URL, Format: "openai", Models: []string{"primary-embed"}, Priority: 10},
+			{Name: "secondary", BaseURL: secondary.URL, Format: "openai", Models: []string{"fallback-embed"}, Priority: 1},
+		},
+		FallbackModels: map[string][]string{"primary-embed": {"fallback-embed"}},
+		APIKeys:        []config.APIKeyConfig{{Key: "sk-embed", Name: "embed", Allowed: []string{"primary-embed"}}},
+		Retry:          config.RetryConfig{Enabled: false},
+	}
+	router := setupFeatureRouter(t, cfg)
+	body := `{"model":"primary-embed","input":"hi"}`
+	w := doFeatureRequest(router, http.MethodPost, "/v1/embeddings", body, "sk-embed")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s, want forwarded 503", w.Code, w.Body.String())
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("passthrough request reached denied fallback model %d times", fallbackCalls.Load())
+	}
+}
+
 func TestStreamFirstByteFailover(t *testing.T) {
 	var primaryHits, secondaryHits atomic.Int32
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

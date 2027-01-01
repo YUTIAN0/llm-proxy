@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -148,7 +149,7 @@ func buildResponseCacheKey(c *gin.Context, info *RelayInfo, body []byte, model s
 		_, _ = h.Write([]byte(value))
 		_, _ = h.Write([]byte{0})
 	}
-	writePart("version", "v1")
+	writePart("version", "v2")
 	method, path, query := "", "", ""
 	if c != nil && c.Request != nil {
 		method = c.Request.Method
@@ -162,6 +163,10 @@ func buildResponseCacheKey(c *gin.Context, info *RelayInfo, body []byte, model s
 	writePart("upstream_model", channel.ResolveModelAlias(model))
 	if info != nil {
 		writePart("thinking", info.ThinkingLevel)
+		writePart("agent_type", info.AgentType)
+		writePart("agent_version", info.AgentVersion)
+		writePart("header_ops", info.headerOps.cacheFingerprint())
+		writePart("forwarded_headers", responseCacheHeaderFingerprint(c, info))
 		if info.ClientAPIKey != "" {
 			writePart("key", hashKey(info.ClientAPIKey))
 		} else {
@@ -176,6 +181,52 @@ func buildResponseCacheKey(c *gin.Context, info *RelayInfo, body []byte, model s
 	writePart("body_len", strconvInt(len(canonicalBody)))
 	_, _ = h.Write(canonicalBody)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// responseCacheHeaderFingerprint captures the forwarded client headers after
+// header policy operations, so requests that reach upstream with different
+// headers never share cached responses.
+func responseCacheHeaderFingerprint(c *gin.Context, info *RelayInfo) string {
+	headers := make(http.Header)
+	if c != nil && c.Request != nil {
+		for name, values := range c.Request.Header {
+			if !isForwardedClientHeader(strings.ToLower(name)) {
+				continue
+			}
+			for _, v := range values {
+				headers.Add(name, v)
+			}
+		}
+	}
+	if info != nil && len(info.headerOps) > 0 {
+		info.headerOps.apply(headers)
+	}
+	if len(headers) == 0 {
+		return ""
+	}
+	grouped := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		grouped[lower] = append(grouped[lower], values...)
+	}
+	keys := make([]string, 0, len(grouped))
+	for k := range grouped {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte(':')
+		for _, v := range grouped[k] {
+			b.WriteString(strconvInt(len(v)))
+			b.WriteByte(':')
+			b.WriteString(v)
+			b.WriteByte(';')
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func hashKey(key string) string {

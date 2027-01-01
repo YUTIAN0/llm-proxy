@@ -138,7 +138,7 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 	info.LastUpstreamStatusCode = httpResp.StatusCode
 	wrapStreamIdleTimeout(httpResp, info)
 
-	if shouldRotateUpstreamKey(ch, httpResp.StatusCode) {
+	if shouldRotateUpstreamKey(info, ch, httpResp.StatusCode) {
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
 		httpResp.Body.Close()
@@ -172,8 +172,11 @@ func doResponsesPassthrough(c *gin.Context, info *RelayInfo, body []byte, ch *co
 		httpResp.Body.Close()
 		info.LastUpstreamStatusCode = httpResp.StatusCode
 		recordUpstreamErrorBody(info, bodyBytes)
-		if hasModelFallback(info.OriginModel) {
+		if info.moreFallbackModels {
 			return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+		}
+		if ra := httpResp.Header.Get("Retry-After"); ra != "" {
+			c.Header("Retry-After", ra)
 		}
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(bodyBytes), "type": "upstream_error"}})
@@ -290,7 +293,7 @@ func handleCompactAutoDetect(c *gin.Context, info *RelayInfo, body []byte, ch *c
 
 	// Pooled key failures must rotate keys on the same channel instead of
 	// falling back to compact endpoint conversion.
-	if shouldRotateUpstreamKey(ch, info.LastUpstreamStatusCode) {
+	if shouldRotateUpstreamKey(info, ch, info.LastUpstreamStatusCode) {
 		return err
 	}
 
@@ -466,7 +469,7 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 	info.LastUpstreamStatusCode = httpResp.StatusCode
 	wrapStreamIdleTimeout(httpResp, info)
 
-	if shouldRotateUpstreamKey(ch, httpResp.StatusCode) {
+	if shouldRotateUpstreamKey(info, ch, httpResp.StatusCode) {
 		info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
 		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
 		recordUpstreamErrorBody(info, respBody)
@@ -490,8 +493,11 @@ func doCompactConversion(c *gin.Context, info *RelayInfo, body []byte, ch *confi
 
 	if httpResp.StatusCode != http.StatusOK {
 		recordUpstreamErrorBody(info, respBody)
-		if hasModelFallback(info.OriginModel) {
+		if info.moreFallbackModels {
 			return fmt.Errorf("upstream returned %d", httpResp.StatusCode)
+		}
+		if ra := httpResp.Header.Get("Retry-After"); ra != "" {
+			c.Header("Retry-After", ra)
 		}
 		recordChannelStats(info, info.OriginModel)
 		c.JSON(httpResp.StatusCode, map[string]any{"error": map[string]any{"message": string(respBody), "type": "upstream_error"}})

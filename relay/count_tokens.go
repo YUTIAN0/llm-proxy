@@ -2,8 +2,11 @@ package relay
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,6 +150,25 @@ func RelayCountTokensHandler(c *gin.Context) {
 			return
 		}
 	}
+	if akCfg != nil {
+		if err := channel.CheckAPIKeyLimits(clientAPIKey, akCfg); err != nil {
+			var rlErr *channel.RateLimitError
+			if errors.As(err, &rlErr) {
+				metrics.RecordRateLimit(rlErr.Scope)
+				if rlErr.RetryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(int(math.Ceil(rlErr.RetryAfter.Seconds()))))
+				}
+			} else {
+				metrics.RecordRateLimit("api_key")
+			}
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{
+				"message": err.Error(),
+				"type":    "rate_limit_error",
+				"code":    "rate_limit_exceeded",
+			}})
+			return
+		}
+	}
 
 	tmpInfo := &RelayInfo{
 		Format:      format,
@@ -165,6 +187,9 @@ func RelayCountTokensHandler(c *gin.Context) {
 		return
 	}
 	tokens := countConvertedTokens(converted)
+	if akCfg != nil {
+		channel.RecordAPIKeyUsage(akCfg.Key, channel.UsageStats{InputTokens: tokens})
+	}
 	if gemini {
 		info.UpstreamModel = tmpInfo.UpstreamModel
 		c.JSON(http.StatusOK, gin.H{"totalTokens": tokens})

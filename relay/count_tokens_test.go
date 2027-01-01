@@ -127,3 +127,42 @@ func TestCountTokensAuthValidationAndPermissions(t *testing.T) {
 		t.Fatalf("GET count_tokens status=%d", w.Code)
 	}
 }
+
+func TestCountTokensEnforcesAPIKeyLimitsAndRecordsUsage(t *testing.T) {
+	cfg := &config.Config{
+		DefaultChannel:  "c",
+		RequireValidKey: true,
+		Channels: []config.ChannelConfig{{
+			Name:    "c",
+			BaseURL: "http://127.0.0.1:1",
+			Format:  "openai",
+			Models:  []string{"claude-sonnet-4-5"},
+		}},
+		APIKeys: []config.APIKeyConfig{{
+			Key: "sk-rpm", Name: "rpm", RPM: 1,
+		}},
+	}
+	router := setupFeatureRouter(t, cfg)
+	body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-rpm")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first count_tokens status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-rpm")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("second count_tokens status=%d body=%s, want 429", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on rate limit response")
+	}
+}

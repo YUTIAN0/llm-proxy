@@ -89,7 +89,9 @@ func writeDimensionMetrics(w io.Writer) error {
 	}
 	durations := make(map[dimDurationKey]histogram, len(dimState.durations))
 	for k, h := range dimState.durations {
-		durations[k] = *h
+		cp := *h
+		cp.counts = append([]uint64(nil), h.counts...)
+		durations[k] = cp
 	}
 	cache := make(map[dimCacheKey]uint64, len(dimState.cache))
 	for k, v := range dimState.cache {

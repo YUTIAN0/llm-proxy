@@ -69,6 +69,9 @@ type RelayInfo struct {
 	UpstreamModelOverride  string
 	headerOps              headerOps
 	responseCacheKey       string
+	moreFallbackModels     bool
+	keyPoolCanRotate       bool
+	keyPoolRotationChecked bool
 }
 
 // SetPreCountProvider registers a lazy token counter that is evaluated only

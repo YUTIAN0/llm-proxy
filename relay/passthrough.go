@@ -354,14 +354,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 	trimmedCT := strings.ToLower(upstreamContentType)
 	jsonBody := strings.Contains(trimmedCT, "json") || strings.HasPrefix(strings.TrimSpace(string(body)), "{")
 	if jsonBody {
-		seenModels := map[string]bool{model: true}
-		for _, fm := range fallbackModelsFor(cfg, model) {
-			if fm == "" || seenModels[fm] {
-				continue
-			}
-			seenModels[fm] = true
-			attemptModels = append(attemptModels, fm)
-		}
+		attemptModels = buildAttemptModels(cfg, akConfig, model, info.RequestID)
 	}
 	maxAttemptsCfg := cfg.Retry.MaxAttempts
 	if maxAttemptsCfg <= 0 {
@@ -469,15 +462,15 @@ func RelayPassthroughHandler(c *gin.Context) {
 					}
 					status := httpResp.StatusCode
 					info.LastUpstreamStatusCode = status
-					if totalKeys > 1 && channel.ShouldCoolDownKey(status) {
+					if channel.ShouldCoolDownKey(status) {
 						channel.MarkChannelKeyFailure(ch.Name, key, 0)
 						excludedKeys[key] = true
-						info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
-						bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
-						httpResp.Body.Close()
-						recordUpstreamErrorBody(info, bodyBytes)
-						reqErr = fmt.Errorf("upstream returned %d", status)
-						if len(excludedKeys) < totalKeys {
+						if totalKeys > 1 && channel.AvailableKeyCountExcluding(ch.Name, excludedKeys) > 0 {
+							info.RetryAfter = parseRetryAfter(httpResp.Header.Get("Retry-After"), time.Now())
+							bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
+							httpResp.Body.Close()
+							recordUpstreamErrorBody(info, bodyBytes)
+							reqErr = fmt.Errorf("upstream returned %d", status)
 							info.RetryCount++
 							reason := "key_" + strconv.Itoa(status)
 							metrics.RecordRetry(ch.Name, reason)
@@ -488,13 +481,12 @@ func RelayPassthroughHandler(c *gin.Context) {
 							httpResp = nil
 							continue
 						}
-						httpResp = nil
+						// No other available key: keep the response so the normal
+						// path can forward its status/body/Retry-After.
 						break
 					}
 					if status < 400 {
 						channel.MarkChannelKeySuccess(ch.Name, key)
-					} else if channel.ShouldCoolDownKey(status) {
-						channel.MarkChannelKeyFailure(ch.Name, key, 0)
 					}
 					break
 				}
@@ -643,7 +635,7 @@ func RelayPassthroughHandler(c *gin.Context) {
 			c.JSON(status, gin.H{"error": "all channels failed: " + lastErr.Error()})
 		}
 	}
-	if info.responseCacheKey != "" && (info.Sensitive == nil || !info.Sensitive.ResponseActive()) {
+	if responseCacheWritable(info) && (info.Sensitive == nil || !info.Sensitive.ResponseActive()) {
 		runWithResponseCacheSingleflight(c, info, execute)
 		return
 	}
@@ -667,7 +659,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 func forwardPassthroughResponse(c *gin.Context, resp *http.Response, info *RelayInfo) error {
 	defer resp.Body.Close()
 	contentType := resp.Header.Get("Content-Type")
-	for _, h := range []string{"Content-Type", "Cache-Control", "X-Accel-Buffering"} {
+	for _, h := range []string{"Content-Type", "Cache-Control", "X-Accel-Buffering", "Retry-After"} {
 		if v := resp.Header.Get(h); v != "" {
 			c.Header(h, v)
 		}
