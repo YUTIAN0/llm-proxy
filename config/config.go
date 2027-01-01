@@ -26,6 +26,7 @@ type Config struct {
 	Routing         RoutingConfig         `yaml:"routing"`
 	Log             LogConfig             `yaml:"log"`
 	SensitiveFilter SensitiveFilterConfig `yaml:"sensitive_filter"`
+	Storage         StorageConfig         `yaml:"storage"`
 }
 
 type ServerConfig struct {
@@ -126,6 +127,110 @@ type LogConfig struct {
 	MaxFiles  int    `yaml:"max_files"`  // rotation count, default 3
 	AuditFile string `yaml:"audit_file"` // JSONL consumption audit, "" = disabled
 	Format    string `yaml:"format"`     // "text" or "json", default "text"
+}
+
+// StorageConfig controls optional durable runtime-data persistence.
+type StorageConfig struct {
+	Driver        string `yaml:"driver"`          // "" (disabled), "sqlite", or "postgres"
+	DSN           string `yaml:"dsn"`             // sqlite file path or postgres DSN
+	AutoMigrate   *bool  `yaml:"auto_migrate"`    // default true
+	RetentionDays int    `yaml:"retention_days"`  // audit retention in days, 0 = keep forever
+	BatchSize     int    `yaml:"batch_size"`      // audit batch size, default 200
+	FlushInterval string `yaml:"flush_interval"`  // audit flush interval, default 200ms
+	QueueSize     int    `yaml:"queue_size"`      // audit queue capacity, default 4096
+	QuotaFailMode string `yaml:"quota_fail_mode"` // "closed" (default) or "open"
+}
+
+const (
+	DefaultStorageBatchSize     = 200
+	DefaultStorageFlushInterval = 200 * time.Millisecond
+	DefaultStorageQueueSize     = 4096
+)
+
+// StorageResolved is StorageConfig with defaults applied.
+type StorageResolved struct {
+	Driver        string
+	DSN           string
+	AutoMigrate   bool
+	RetentionDays int
+	BatchSize     int
+	FlushInterval time.Duration
+	QueueSize     int
+	QuotaFailMode string
+}
+
+// Resolved applies defaults to the storage configuration.
+func (s StorageConfig) Resolved() StorageResolved {
+	r := StorageResolved{
+		Driver:        strings.ToLower(strings.TrimSpace(s.Driver)),
+		DSN:           strings.TrimSpace(s.DSN),
+		AutoMigrate:   boolDefault(s.AutoMigrate, true),
+		RetentionDays: s.RetentionDays,
+		BatchSize:     s.BatchSize,
+		FlushInterval: DefaultStorageFlushInterval,
+		QueueSize:     s.QueueSize,
+		QuotaFailMode: strings.ToLower(strings.TrimSpace(s.QuotaFailMode)),
+	}
+	if r.BatchSize <= 0 {
+		r.BatchSize = DefaultStorageBatchSize
+	}
+	if r.QueueSize <= 0 {
+		r.QueueSize = DefaultStorageQueueSize
+	}
+	if r.QuotaFailMode == "" {
+		r.QuotaFailMode = "closed"
+	}
+	if s.FlushInterval != "" {
+		if d, err := time.ParseDuration(s.FlushInterval); err == nil && d > 0 {
+			r.FlushInterval = d
+		}
+	}
+	return r
+}
+
+// Enabled reports whether a storage backend is configured.
+func (s StorageConfig) Enabled() bool {
+	return strings.TrimSpace(s.Driver) != ""
+}
+
+func (s *StorageConfig) Validate() error {
+	driver := strings.ToLower(strings.TrimSpace(s.Driver))
+	switch driver {
+	case "", "sqlite", "postgres":
+	default:
+		return fmt.Errorf("storage.driver %q is not supported (use sqlite or postgres)", s.Driver)
+	}
+	if driver == "" {
+		if strings.TrimSpace(s.DSN) != "" {
+			return fmt.Errorf("storage.dsn set but storage.driver is empty")
+		}
+	} else if strings.TrimSpace(s.DSN) == "" {
+		return fmt.Errorf("storage.dsn is required when storage.driver is %q", driver)
+	}
+	if s.RetentionDays < 0 {
+		return fmt.Errorf("storage.retention_days must not be negative")
+	}
+	if s.BatchSize < 0 {
+		return fmt.Errorf("storage.batch_size must not be negative")
+	}
+	if s.QueueSize < 0 {
+		return fmt.Errorf("storage.queue_size must not be negative")
+	}
+	if s.FlushInterval != "" {
+		d, err := time.ParseDuration(s.FlushInterval)
+		if err != nil {
+			return fmt.Errorf("storage.flush_interval: invalid duration %q: %w", s.FlushInterval, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("storage.flush_interval must be positive")
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(s.QuotaFailMode)) {
+	case "", "closed", "open":
+	default:
+		return fmt.Errorf("storage.quota_fail_mode %q is not supported (use closed or open)", s.QuotaFailMode)
+	}
+	return nil
 }
 
 // SensitiveFilterConfig controls reversible sensitive-data redaction for
@@ -243,7 +348,31 @@ func (s SensitiveFilterConfig) Resolved() SensitiveFilterResolved {
 	return r
 }
 
-var sensitiveCustomNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+var (
+	sensitiveCustomNamePattern        = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+	sensitiveCustomNumericSuffixRegex = regexp.MustCompile(`_[0-9]+$`)
+)
+
+// normalizeSensitiveRuleName mirrors sensitive.sanitizeTypeName so config
+// validation catches names that compile to the same entity type.
+func normalizeSensitiveRuleName(name string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.ToUpper(strings.TrimSpace(name)) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevUnderscore = false
+		} else if !prevUnderscore && b.Len() > 0 {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		out = "RULE"
+	}
+	return out
+}
 
 // Validate checks custom rules and limits for the sensitive filter.
 func (s *SensitiveFilterConfig) Validate() error {
@@ -268,11 +397,14 @@ func (s *SensitiveFilterConfig) Validate() error {
 		if !sensitiveCustomNamePattern.MatchString(name) {
 			return fmt.Errorf("sensitive_filter.rules.custom[%d]: invalid name %q (use letters, digits, '_' or '-')", i, rule.Name)
 		}
-		key := strings.ReplaceAll(strings.ToUpper(name), "-", "_")
+		key := normalizeSensitiveRuleName(name)
 		if seen[key] {
 			return fmt.Errorf("sensitive_filter.rules.custom[%d]: duplicate rule name %q", i, name)
 		}
 		seen[key] = true
+		if sensitiveCustomNumericSuffixRegex.MatchString(key) {
+			return fmt.Errorf("sensitive_filter.rules.custom[%d]: rule name %q must not end with _<digits> (conflicts with token format)", i, name)
+		}
 		if rule.Pattern == "" {
 			return fmt.Errorf("sensitive_filter.rules.custom[%d]: pattern is required", i)
 		}
@@ -429,6 +561,9 @@ func (cfg *Config) Validate() error {
 		return fmt.Errorf("log.max_files must not be negative")
 	}
 	if err := cfg.SensitiveFilter.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.Storage.Validate(); err != nil {
 		return err
 	}
 	return nil

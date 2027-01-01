@@ -180,6 +180,7 @@ type ClaudeStreamState struct {
 	PendingText       string
 	StopReason        string
 	ToolBlocks        map[int]*ToolBlockState
+	Info              *RelayInfo
 }
 
 type ToolBlockState struct {

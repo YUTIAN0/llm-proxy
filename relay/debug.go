@@ -22,14 +22,10 @@ func debugLog(format string, v ...any) {
 	}
 }
 
-func logClientSSE(event string, data []byte) {
+func logClientSSE(info *RelayInfo, event string, data []byte) {
 	if isDebugEnabled() {
-		debugData := string(data)
-		if len(debugData) > 500 {
-			debugData = debugData[:500] + "..."
-		}
 		logger.Debug("client SSE event",
-			logger.Fields{"event": event, "data": debugData})
+			logger.Fields{"event": event, "data": debugStringForLog(info, string(data), 500)})
 	}
 }
 
@@ -183,7 +179,7 @@ func logRelayResponse(info *RelayInfo, adaptor Adaptor, statusCode int, duration
 	rl.Info("relay request", fields)
 
 	// Also write audit log
-	if currentConfig() != nil && currentConfig().Log.AuditFile != "" {
+	if currentConfig() != nil && (currentConfig().Log.AuditFile != "" || logger.HasAuditSink()) {
 		writeAuditLog(info, adaptor, statusCode, duration, err)
 	}
 }

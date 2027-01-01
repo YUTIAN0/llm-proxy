@@ -45,6 +45,7 @@ func (a *ClaudeToOpenAIAdaptor) streamClaudeResponse(c *gin.Context, resp *http.
 
 	state := &ClaudeStreamState{
 		ToolBlocks: make(map[int]*ToolBlockState),
+		Info:       info,
 	}
 	// Always sync usage accumulated so far, including when the upstream stream
 	// errors mid-way, so metrics, audit and channel stats record partial usage.
@@ -157,11 +158,11 @@ func (a *ClaudeToOpenAIAdaptor) sendStreamEnd(c *gin.Context, state *ClaudeStrea
 		},
 	})
 	c.Writer.WriteString("data: " + string(deltaData) + "\n\n")
-	logClientSSE("message_delta", deltaData)
+	logClientSSE(state.Info, "message_delta", deltaData)
 
 	c.Writer.WriteString("event: message_stop\n")
 	c.Writer.WriteString("data: {\"type\":\"message_stop\"}\n\n")
-	logClientSSE("message_stop", []byte(`{"type":"message_stop"}`))
+	logClientSSE(state.Info, "message_stop", []byte(`{"type":"message_stop"}`))
 
 	state.SentMessageStop = true
 }
@@ -247,7 +248,7 @@ func (a *ClaudeToOpenAIAdaptor) openaiSseToClaudeWithState(c *gin.Context, sseEv
 			},
 		})
 		c.Writer.WriteString("data: " + string(msg) + "\n\n")
-		logClientSSE("message_start", msg)
+		logClientSSE(state.Info, "message_start", msg)
 	}
 
 	if delta != nil {
@@ -515,7 +516,7 @@ func (a *ClaudeToOpenAIAdaptor) emitThinkingDelta(c *gin.Context, content string
 			},
 		})
 		c.Writer.WriteString("data: " + string(blockData) + "\n\n")
-		logClientSSE("content_block_start", blockData)
+		logClientSSE(state.Info, "content_block_start", blockData)
 
 		state.LastMessageType = LastMessageTypeThinking
 		state.SentThinkingStart = true
@@ -531,7 +532,7 @@ func (a *ClaudeToOpenAIAdaptor) emitThinkingDelta(c *gin.Context, content string
 		},
 	})
 	c.Writer.WriteString("data: " + string(deltaData) + "\n\n")
-	logClientSSE("content_block_delta", deltaData)
+	logClientSSE(state.Info, "content_block_delta", deltaData)
 }
 
 //nolint:errcheck
@@ -551,7 +552,7 @@ func (a *ClaudeToOpenAIAdaptor) emitTextDelta(c *gin.Context, text string, state
 			},
 		})
 		c.Writer.WriteString("data: " + string(blockData) + "\n\n")
-		logClientSSE("content_block_start", blockData)
+		logClientSSE(state.Info, "content_block_start", blockData)
 
 		state.LastMessageType = LastMessageTypeText
 		state.SentTextStart = true
@@ -567,7 +568,7 @@ func (a *ClaudeToOpenAIAdaptor) emitTextDelta(c *gin.Context, text string, state
 		},
 	})
 	c.Writer.WriteString("data: " + string(deltaData) + "\n\n")
-	logClientSSE("content_block_delta", deltaData)
+	logClientSSE(state.Info, "content_block_delta", deltaData)
 }
 
 func (a *ClaudeToOpenAIAdaptor) extractThinkingTags(text string, state *ClaudeStreamState) (thinking string, remaining string) {

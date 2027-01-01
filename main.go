@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/llm-proxy/proxy"
 	"github.com/llm-proxy/relay"
 	"github.com/llm-proxy/service"
+	"github.com/llm-proxy/storage"
 )
 
 type configStore struct {
@@ -46,6 +48,7 @@ func (s *configStore) set(cfg *config.Config) {
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
+	importAudit := flag.String("import-audit", "", "import a JSONL audit file into configured storage and exit")
 	flag.Parse()
 
 	store := &configStore{path: *configPath}
@@ -53,14 +56,32 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
 	}
+	if *importAudit != "" {
+		if err := importAuditFileFromConfig(cfg, *importAudit); err != nil {
+			log.Fatalf("failed to import audit file: %v", err)
+		}
+		return
+	}
 	if err := applyConfig(cfg, store.get()); err != nil {
 		log.Fatalf("failed to apply config: %v", err)
 	}
 	store.set(cfg)
 
+	persist, err := initPersistence(cfg)
+	if err != nil {
+		log.Fatalf("failed to initialize storage: %v", err)
+	}
+	if persist != nil {
+		defer func() {
+			if err := persist.close(); err != nil {
+				log.Printf("failed to close storage: %v", err)
+			}
+		}()
+	}
+
 	var ready atomic.Bool
 	ready.Store(true)
-	router := buildRouter(store, &ready)
+	router := buildRouter(store, &ready, persist)
 
 	addr := ":8080"
 	if cfg.Server.Port > 0 {
@@ -193,6 +214,9 @@ func reloadConfig(store *configStore, oldStat fileMeta) fileMeta {
 		if cfg.Server.Port != oldCfg.Server.Port || cfg.Server.TLS != oldCfg.Server.TLS {
 			log.Printf("warning: server.port/tls changed; restart required to rebind listener")
 		}
+		if !reflect.DeepEqual(cfg.Storage, oldCfg.Storage) {
+			log.Printf("warning: storage configuration changed; restart required to apply")
+		}
 	}
 	log.Printf("configuration reloaded from %s", store.path)
 	logger.Info("configuration reloaded", logger.Fields{"path": store.path})
@@ -255,7 +279,7 @@ func shutdownServer(srv *http.Server, store *configStore, ready *atomic.Bool) {
 	log.Printf("server stopped")
 }
 
-func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
+func buildRouter(store *configStore, ready *atomic.Bool, persist *persistenceHandle) *gin.Engine {
 	r := gin.Default()
 
 	// OpenAI compatible and Claude/Gemini relay handlers
@@ -381,7 +405,7 @@ func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
-		c.JSON(http.StatusOK, buildAdminStats(cfg))
+		c.JSON(http.StatusOK, buildAdminStats(c.Request.Context(), cfg, persist))
 	})
 
 	// GET /admin/errors - query failed requests from the audit log
@@ -391,7 +415,7 @@ func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
-		queryAuditErrors(c, cfg)
+		queryAuditErrors(c, cfg, persist)
 	})
 
 	// GET /usage - usage report (JSON or text)
@@ -401,14 +425,27 @@ func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
-		if cfg == nil || cfg.Log.AuditFile == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
-			return
-		}
-		entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
+		var entries []logger.AuditEntry
+		if st := storeFrom(persist); st != nil {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+			var err error
+			entries, _, err = st.QueryAudits(ctx, storage.AuditFilter{})
+			cancel()
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+		} else {
+			if cfg == nil || cfg.Log.AuditFile == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
+				return
+			}
+			var err error
+			entries, err = loadAuditEntriesCached(cfg.Log.AuditFile)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
 		}
 		report := logger.GenerateReport(entries)
 		format := c.Query("format")
@@ -429,22 +466,33 @@ func buildRouter(store *configStore, ready *atomic.Bool) *gin.Engine {
 			return
 		}
 		keyName := c.Param("key")
-		if cfg == nil || cfg.Log.AuditFile == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
-			return
-		}
-		entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		var filtered []logger.AuditEntry
-		for _, e := range entries {
-			if e.APIKeyName == keyName {
-				filtered = append(filtered, e)
+		var entries []logger.AuditEntry
+		if st := storeFrom(persist); st != nil {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+			var err error
+			entries, _, err = st.QueryAudits(ctx, storage.AuditFilter{APIKeyName: keyName})
+			cancel()
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+		} else {
+			if cfg == nil || cfg.Log.AuditFile == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
+				return
+			}
+			loaded, err := loadAuditEntriesCached(cfg.Log.AuditFile)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			for _, e := range loaded {
+				if e.APIKeyName == keyName {
+					entries = append(entries, e)
+				}
 			}
 		}
-		report := logger.GenerateReport(filtered)
+		report := logger.GenerateReport(entries)
 		format := c.Query("format")
 		if format == "json" {
 			jsonBytes, _ := logger.FormatReportJSON(report)
@@ -465,7 +513,7 @@ func adminKey(cfg *config.Config) string {
 	return cfg.Server.AdminKey
 }
 
-func buildAdminStats(cfg *config.Config) gin.H {
+func buildAdminStats(ctx context.Context, cfg *config.Config, persist *persistenceHandle) gin.H {
 	cfgSummary := gin.H{}
 	var keys []map[string]any
 	if cfg != nil {
@@ -489,6 +537,17 @@ func buildAdminStats(cfg *config.Config) gin.H {
 			keys = append(keys, channel.APIKeyQuotaStatus(ak.Key, &ak))
 		}
 	}
+	statsSnapshot := channel.StatsSnapshot()
+	if st := storeFrom(persist); st != nil && cfg != nil && cfg.Stats.Enabled {
+		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		snap, err := st.StatsSnapshot(queryCtx, int64(time.Since(processStart).Seconds()))
+		cancel()
+		if err != nil {
+			log.Printf("[storage] stats snapshot failed: %v", err)
+		} else {
+			statsSnapshot = snap
+		}
+	}
 	return gin.H{
 		"metrics":          metrics.GetSnapshot(),
 		"channels":         cfgSummary["channels"],
@@ -498,21 +557,12 @@ func buildAdminStats(cfg *config.Config) gin.H {
 		"health":           channel.GetAllHealth(),
 		"circuit_breakers": relay.GetCircuitBreakers(),
 		"concurrency":      channel.ChannelConcurrencySnapshot(),
-		"stats":            channel.StatsSnapshot(),
+		"stats":            statsSnapshot,
 		"api_key_quotas":   keys,
 	}
 }
 
-func queryAuditErrors(c *gin.Context, cfg *config.Config) {
-	if cfg == nil || cfg.Log.AuditFile == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
-		return
-	}
-	entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
+func queryAuditErrors(c *gin.Context, cfg *config.Config, persist *persistenceHandle) {
 	channelFilter := c.Query("channel")
 	modelFilter := c.Query("model")
 	keyFilter := c.Query("key")
@@ -550,6 +600,51 @@ func queryAuditErrors(c *gin.Context, cfg *config.Config) {
 		if n, err := strconv.Atoi(s); err == nil && n >= 0 {
 			offset = n
 		}
+	}
+	if st := storeFrom(persist); st != nil {
+		filter := storage.AuditFilter{
+			MinStatus:  minStatus,
+			Channel:    channelFilter,
+			Model:      modelFilter,
+			APIKeyName: keyFilter,
+			Endpoint:   endpointFilter,
+			Format:     formatFilter,
+			Limit:      limit,
+			Offset:     offset,
+			OrderDesc:  true,
+		}
+		if !since.IsZero() {
+			filter.Since = &since
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+		entries, total, err := st.QueryAudits(ctx, filter)
+		cancel()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if offset > total {
+			offset = total
+		}
+		if entries == nil {
+			entries = []logger.AuditEntry{}
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"total":  total,
+			"limit":  limit,
+			"offset": offset,
+			"errors": entries,
+		})
+		return
+	}
+	if cfg == nil || cfg.Log.AuditFile == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "audit_file not configured"})
+		return
+	}
+	entries, err := loadAuditEntriesCached(cfg.Log.AuditFile)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
 
 	var filtered []logger.AuditEntry

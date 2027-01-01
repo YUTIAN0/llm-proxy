@@ -36,6 +36,21 @@ func sensitiveKeyType(key string) (EntityType, bool) {
 		"sessiontoken", "sessionid", "bearer", "credential", "credentials":
 		return EntitySecret, true
 	}
+	// PII-like keys (also lets numeric scalar values be filtered by key).
+	switch norm {
+	case "email", "mail", "emailaddress", "邮箱", "电子邮箱", "邮件地址":
+		return EntityEmail, true
+	case "phone", "mobile", "telephone", "tel", "phonenumber", "mobilephone",
+		"手机", "手机号", "手机号码", "电话号码", "联系电话":
+		return EntityPhone, true
+	case "idcard", "idcardnumber", "identitycard", "身份证", "身份证号", "身份证号码":
+		return EntityIDCard, true
+	case "creditcard", "creditcardnumber", "cardnumber", "bankcard",
+		"银行卡", "银行卡号", "信用卡", "信用卡号":
+		return EntityCreditCard, true
+	case "iban":
+		return EntityIBAN, true
+	}
 	if strings.HasSuffix(norm, "token") || strings.HasSuffix(norm, "secret") ||
 		strings.HasSuffix(norm, "apikey") || strings.HasSuffix(norm, "accesskey") ||
 		strings.HasSuffix(norm, "privatekey") || strings.HasSuffix(norm, "credential") {
@@ -91,6 +106,16 @@ func isStructuralKey(key string) bool {
 	return structuralKeys[strings.ToLower(key)]
 }
 
+// isJSONTextKey reports fields whose string value is JSON-encoded (tool call
+// arguments or partial JSON fragments) and should be filtered as JSON.
+func isJSONTextKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "arguments", "partial_json":
+		return true
+	}
+	return false
+}
+
 func (e *Engine) keyEntityEnabled(entity EntityType) bool {
 	if e == nil {
 		return false
@@ -98,8 +123,10 @@ func (e *Engine) keyEntityEnabled(entity EntityType) bool {
 	switch entity {
 	case EntityPassword:
 		return e.cfg.Password
-	case EntitySecret:
+	case EntitySecret, EntityAPIKey, EntityJWT, EntityPrivateKey:
 		return e.cfg.Secrets
+	case EntityEmail, EntityPhone, EntityCreditCard, EntityIDCard, EntityIBAN:
+		return e.cfg.PII
 	}
 	return true
 }

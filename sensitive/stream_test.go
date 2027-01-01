@@ -362,3 +362,266 @@ func TestTextPipelineCrossChunkPasswordContext(t *testing.T) {
 		t.Fatalf("pipeline mismatch:\n got: %q\nwant: %q", out.String(), want)
 	}
 }
+
+func ssePayloads(raw string) []string {
+	var payloads []string
+	for _, block := range strings.Split(raw, "\n\n") {
+		var dataLines []string
+		for _, line := range strings.Split(block, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				dataLines = append(dataLines, strings.TrimPrefix(line, "data: "))
+			} else if strings.HasPrefix(line, "data:") {
+				dataLines = append(dataLines, strings.TrimPrefix(line, "data:"))
+			}
+		}
+		if len(dataLines) > 0 {
+			payloads = append(payloads, strings.Join(dataLines, "\n"))
+		}
+	}
+	return payloads
+}
+
+func sseRaw(events []string) string {
+	var b strings.Builder
+	for _, ev := range events {
+		b.WriteString("data: ")
+		b.WriteString(ev)
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+func TestSSEGeminiFunctionCallArgsRedacted(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	events := []string{
+		`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"email":"new@example.com","phone":13812345678,"note":"ok"}}}]}}]}`,
+		`{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}`,
+	}
+	proc := sess.NewResponseProcessor(true)
+	got := feedChunks(proc, []byte(sseRaw(events)), 11)
+	for _, leak := range []string{"new@example.com", "13812345678"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("Gemini functionCall args leaked %q: %s", leak, got)
+		}
+	}
+	sawArgs := false
+	for _, payload := range ssePayloads(got) {
+		if payload == "[DONE]" {
+			continue
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(payload), &root); err != nil {
+			t.Fatalf("output SSE payload invalid JSON: %v: %s", err, payload)
+		}
+		cands, _ := root["candidates"].([]any)
+		if len(cands) == 0 {
+			continue
+		}
+		cand, _ := cands[0].(map[string]any)
+		content, _ := cand["content"].(map[string]any)
+		parts, _ := content["parts"].([]any)
+		if len(parts) == 0 {
+			continue
+		}
+		part, _ := parts[0].(map[string]any)
+		fc, _ := part["functionCall"].(map[string]any)
+		if fc == nil {
+			continue
+		}
+		args, _ := fc["args"].(map[string]any)
+		if args["email"] == "[REDACTED_EMAIL]" && args["phone"] == "[REDACTED_PHONE]" &&
+			args["note"] == "ok" && fc["name"] == "lookup" {
+			sawArgs = true
+		}
+	}
+	if !sawArgs {
+		t.Fatalf("Gemini functionCall args not redacted in output: %s", got)
+	}
+}
+
+func TestSSEOpenAIAudioTranscriptSplitChunks(t *testing.T) {
+	eng := newTestEngine(t, func(c *config.SensitiveFilterConfig) {
+		c.Limits.StreamWindowBytes = 16
+	})
+	sess := eng.NewSession()
+	events := []string{
+		`{"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{"audio":{"data":"YWxpY2VAZXhhbXBsZS5jb20=","transcript":"contact new@"}}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{"audio":{"transcript":"example.com now"}}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	}
+	proc := sess.NewResponseProcessor(true)
+	got := feedChunks(proc, []byte(sseRaw(events)), 9)
+	if strings.Contains(got, "new@example.com") {
+		t.Fatalf("audio transcript leaked email: %s", got)
+	}
+	var transcript strings.Builder
+	var audioData string
+	for _, payload := range ssePayloads(got) {
+		if payload == "[DONE]" {
+			continue
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(payload), &root); err != nil {
+			t.Fatalf("output SSE payload invalid JSON: %v: %s", err, payload)
+		}
+		choices, _ := root["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		choice, _ := choices[0].(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		audio, _ := delta["audio"].(map[string]any)
+		if audio == nil {
+			continue
+		}
+		if s, ok := audio["transcript"].(string); ok {
+			transcript.WriteString(s)
+		}
+		if d, ok := audio["data"].(string); ok && d != "" {
+			audioData = d
+		}
+	}
+	if audioData != "YWxpY2VAZXhhbXBsZS5jb20=" {
+		t.Fatalf("audio data should be untouched, got %q", audioData)
+	}
+	if transcript.String() != "contact [REDACTED_EMAIL] now" {
+		t.Fatalf("unexpected transcript filtering: %q", transcript.String())
+	}
+}
+
+func TestSSEOpenAIToolArgumentsPreserveJSON(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	events := []string{
+		`{"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"phone\":138"}}]}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"12345678,\"email\":\"new@example.com\"}"}}]}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`[DONE]`,
+	}
+	proc := sess.NewResponseProcessor(true)
+	got := feedChunks(proc, []byte(sseRaw(events)), 13)
+	for _, leak := range []string{"13812345678", "new@example.com"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("stream arguments leaked %q: %s", leak, got)
+		}
+	}
+	var argsJSON strings.Builder
+	for _, payload := range ssePayloads(got) {
+		if payload == "[DONE]" {
+			continue
+		}
+		var root map[string]any
+		if err := json.Unmarshal([]byte(payload), &root); err != nil {
+			t.Fatalf("output SSE payload invalid JSON: %v: %s", err, payload)
+		}
+		choices, _ := root["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		choice, _ := choices[0].(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		tcs, _ := delta["tool_calls"].([]any)
+		for _, tc := range tcs {
+			tcm, _ := tc.(map[string]any)
+			fn, _ := tcm["function"].(map[string]any)
+			if s, ok := fn["arguments"].(string); ok {
+				argsJSON.WriteString(s)
+			}
+		}
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(argsJSON.String()), &args); err != nil {
+		t.Fatalf("stream tool arguments invalid JSON: %v: %q", err, argsJSON.String())
+	}
+	if args["phone"] != "[REDACTED_PHONE]" || args["email"] != "[REDACTED_EMAIL]" {
+		t.Fatalf("unexpected filtered stream arguments: %#v", args)
+	}
+}
+
+func TestSSEClaudePartialJSONPreserveJSON(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}`,
+		`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"phone\":138"}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"12345678,\"email\":\"new@example.com\"}"}}`,
+		`{"type":"content_block_stop","index":1}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}`,
+		`{"type":"message_stop"}`,
+	}
+	proc := sess.NewResponseProcessor(true)
+	got := feedChunks(proc, []byte(sseRaw(events)), 17)
+	for _, leak := range []string{"13812345678", "new@example.com"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("Claude partial_json leaked %q: %s", leak, got)
+		}
+	}
+	var partial strings.Builder
+	for _, payload := range ssePayloads(got) {
+		var root map[string]any
+		if err := json.Unmarshal([]byte(payload), &root); err != nil {
+			t.Fatalf("output SSE payload invalid JSON: %v: %s", err, payload)
+		}
+		delta, _ := root["delta"].(map[string]any)
+		if s, ok := delta["partial_json"].(string); ok {
+			partial.WriteString(s)
+		}
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(partial.String()), &args); err != nil {
+		t.Fatalf("Claude partial_json became invalid JSON: %v: %q", err, partial.String())
+	}
+	if args["phone"] != "[REDACTED_PHONE]" || args["email"] != "[REDACTED_EMAIL]" {
+		t.Fatalf("unexpected filtered Claude partial_json: %#v", args)
+	}
+}
+
+func TestSSEResponsesFunctionCallArgumentsPreserveJSON(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	events := []string{
+		`{"type":"response.created","response":{"id":"resp_1"}}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"phone\":138"}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"12345678,\"email\":\"new@example.com\"}"}`,
+		`{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"phone\":13812345678,\"email\":\"new@example.com\"}"}`,
+		`{"type":"response.completed","response":{"id":"resp_1"}}`,
+	}
+	proc := sess.NewResponseProcessor(true)
+	got := feedChunks(proc, []byte(sseRaw(events)), 19)
+	for _, leak := range []string{"13812345678", "new@example.com"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("Responses function_call arguments leaked %q: %s", leak, got)
+		}
+	}
+	var deltas, doneArgs strings.Builder
+	sawDone := false
+	for _, payload := range ssePayloads(got) {
+		var root map[string]any
+		if err := json.Unmarshal([]byte(payload), &root); err != nil {
+			t.Fatalf("output SSE payload invalid JSON: %v: %s", err, payload)
+		}
+		if s, ok := root["delta"].(string); ok {
+			deltas.WriteString(s)
+		}
+		if s, ok := root["arguments"].(string); ok && root["type"] == "response.function_call_arguments.done" {
+			doneArgs.WriteString(s)
+			sawDone = true
+		}
+	}
+	if !sawDone {
+		t.Fatalf("done event missing: %s", got)
+	}
+	for name, raw := range map[string]string{"delta": deltas.String(), "done": doneArgs.String()} {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			t.Fatalf("Responses %s arguments invalid JSON: %v: %q", name, err, raw)
+		}
+		if args["phone"] != "[REDACTED_PHONE]" || args["email"] != "[REDACTED_EMAIL]" {
+			t.Fatalf("unexpected filtered Responses %s arguments: %#v", name, args)
+		}
+	}
+}

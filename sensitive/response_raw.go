@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"sort"
+	"strings"
 )
 
 // processRawResponse handles complete non-SSE responses. Valid JSON is
@@ -71,6 +72,16 @@ func (s *Session) processResponseJSONValue(v any, key string) (any, bool) {
 			}
 		}
 		return x, changed
+	case json.Number:
+		if s.FilterResponse {
+			if entity, ok := sensitiveKeyType(key); ok && s.eng.keyEntityEnabled(entity) {
+				if !isPlaceholderValue(x.String()) {
+					s.record("response", entity, 1)
+					return "[REDACTED_" + string(entity) + "]", true
+				}
+			}
+		}
+		return v, false
 	case string:
 		out, ch := s.processResponseString(x, key)
 		return out, ch
@@ -82,6 +93,11 @@ func (s *Session) processResponseJSONValue(v any, key string) (any, bool) {
 func (s *Session) processResponseString(val, key string) (string, bool) {
 	if val == "" {
 		return val, false
+	}
+	if isJSONTextKey(key) && !isStructuralKey(key) {
+		if out, changed, valid := s.processResponseJSONText(val); valid {
+			return out, changed
+		}
 	}
 	out := val
 	changed := false
@@ -106,4 +122,37 @@ func (s *Session) processResponseString(val, key string) (string, bool) {
 		}
 	}
 	return out, changed
+}
+
+// processResponseJSONText processes a JSON-encoded string field (tool call
+// arguments / partial JSON) structurally, preserving valid JSON.
+func (s *Session) processResponseJSONText(val string) (string, bool, bool) {
+	trimmed := strings.TrimSpace(val)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return val, false, false
+	}
+	dec := json.NewDecoder(strings.NewReader(val))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return val, false, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return val, false, false
+	}
+	switch v.(type) {
+	case map[string]any, []any:
+	default:
+		return val, false, false
+	}
+	nv, changed := s.processResponseJSONValue(v, "")
+	if !changed {
+		return val, false, true
+	}
+	out, err := marshalJSONNoEscape(nv)
+	if err != nil {
+		return val, false, true
+	}
+	return string(out), true, true
 }

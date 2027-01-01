@@ -6,12 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/llm-proxy/config"
+	"github.com/llm-proxy/logger"
 )
 
 func sensitiveBool(v bool) *bool { return &v }
@@ -295,5 +298,78 @@ func TestSensitive_RequestDisabledResponseFilterStillApplies(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "leak@example.com") {
 		t.Fatalf("response filter did not apply when request filter disabled: %s", w.Body.String())
+	}
+}
+
+func TestSensitive_ClaudeStreamDebugLogRedacted(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "debug.log")
+	if err := logger.Init(logger.Config{Level: "debug", Format: "json", File: logPath}); err != nil {
+		t.Fatalf("logger.Init: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = logger.Init(logger.Config{Level: "info"})
+	})
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodyStr := string(b)
+		if strings.Contains(bodyStr, "alice@example.com") || !strings.Contains(bodyStr, "[REDACTED_EMAIL_") {
+			http.Error(w, "request not filtered: "+bodyStr, http.StatusBadRequest)
+			return
+		}
+		var req map[string]any
+		_ = json.Unmarshal(b, &req)
+		content := ""
+		if msgs, ok := req["messages"].([]any); ok && len(msgs) > 0 {
+			if m, ok := msgs[0].(map[string]any); ok {
+				content, _ = m["content"].(string)
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunk, _ := json.Marshal(map[string]any{
+			"id": "1", "model": "m",
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": content + " contact new@example.com"}}},
+		})
+		finish := `{"id":"1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+		fmt.Fprintf(w, "data: %s\n\n", chunk)
+		flusher.Flush()
+		fmt.Fprintf(w, "data: %s\n\n", finish)
+		flusher.Flush()
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer stub.Close()
+
+	cfg := sensitiveTestConfig(stub.URL, nil)
+	cfg.Channels[0].Models = []string{"m"}
+	router := setupFeatureRouter(t, cfg)
+	body := `{"model":"m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"my email alice@example.com"}]}`
+	w := doFeatureRequest(router, "POST", "/v1/messages", body, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	clientBody := w.Body.String()
+	if !strings.Contains(clientBody, "alice@example.com") {
+		t.Fatalf("request email not restored in Claude stream: %s", clientBody)
+	}
+	if strings.Contains(clientBody, "new@example.com") || !strings.Contains(clientBody, "[REDACTED_EMAIL]") {
+		t.Fatalf("new email not filtered in Claude stream: %s", clientBody)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read debug log: %v", err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "client SSE event") {
+		t.Fatalf("debug log did not capture client SSE events: %s", logText)
+	}
+	for _, leak := range []string{"alice@example.com", "new@example.com"} {
+		if strings.Contains(logText, leak) {
+			t.Fatalf("debug log leaked %q: %s", leak, logText)
+		}
+	}
+	if !strings.Contains(logText, "[REDACTED_EMAIL]") {
+		t.Fatalf("debug log missing redaction marker: %s", logText)
 	}
 }

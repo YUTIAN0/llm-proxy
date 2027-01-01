@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -188,7 +190,7 @@ func (s *sseStream) processEvent(block []byte) []byte {
 		return out
 	}
 	var root map[string]any
-	if err := json.Unmarshal([]byte(data), &root); err != nil {
+	if err := decodeSSEObject(data, &root); err != nil {
 		processed := s.session.ProcessResponseText(data)
 		return []byte(renderSSEBlock(prefix, processed))
 	}
@@ -221,7 +223,7 @@ func (s *sseStream) processEvent(block []byte) []byte {
 	} else if len(ctx.usedKeys) > 0 {
 		keys := make([]string, 0, len(s.activeKeys))
 		for k := range s.activeKeys {
-			if !ctx.usedKeys[k] {
+			if !ctx.usedKeys[k] && !s.isJSONArgsProc(k) {
 				keys = append(keys, k)
 			}
 		}
@@ -301,26 +303,25 @@ func (s *sseStream) rewriteValue(v any, key string, path []any, ctx *eventCtx) a
 		sort.Strings(keys)
 		for _, k := range keys {
 			child := x[k]
-			switch child.(type) {
+			switch childVal := child.(type) {
 			case map[string]any, []any:
-				x[k] = s.rewriteValue(child, k, appendPath(path, k), ctx)
+				x[k] = s.rewriteValue(childVal, k, appendPath(path, k), ctx)
 			case string:
-				if !textKeys[k] {
-					continue
-				}
-				x[k] = s.processTextLeaf(child.(string), k, path, ctx)
+				x[k] = s.processTextLeaf(childVal, k, path, ctx)
+			case json.Number:
+				x[k] = s.processScalarLeaf(childVal, k)
 			}
 		}
 		return x
 	case []any:
 		for i, item := range x {
-			switch item.(type) {
+			switch itemVal := item.(type) {
 			case map[string]any, []any:
-				x[i] = s.rewriteValue(item, key, appendPath(path, i), ctx)
+				x[i] = s.rewriteValue(itemVal, key, appendPath(path, i), ctx)
 			case string:
-				if textKeys[key] {
-					x[i] = s.processTextLeaf(item.(string), key, path, ctx)
-				}
+				x[i] = s.processTextLeaf(itemVal, key, path, ctx)
+			case json.Number:
+				x[i] = s.processScalarLeaf(itemVal, key)
 			}
 		}
 		return x
@@ -337,18 +338,22 @@ func appendPath(path []any, seg any) []any {
 }
 
 func (s *sseStream) processTextLeaf(val, key string, parentPath []any, ctx *eventCtx) string {
-	if val == "" || !textKeys[key] {
+	if val == "" || isOpaqueLeaf(key, parentPath) {
 		return val
 	}
 	stateKey, stateful := statefulFieldKey(val, key, parentPath, ctx)
 	if !stateful {
-		return s.session.ProcessResponseText(val)
+		out, _ := s.session.processResponseString(val, key)
+		return out
 	}
 	f := s.procs[stateKey]
 	if f == nil {
 		f = &statefulField{
 			pipe: newTextPipeline(s.session.eng, s.session.Vault, s.session,
 				s.session.FilterResponse, s.session.RestoreResponse, s.window),
+		}
+		if isJSONArgsField(key, parentPath, ctx) {
+			f.pipe.jsonArgs = true
 		}
 		s.procs[stateKey] = f
 	}
@@ -371,6 +376,13 @@ func statefulFieldKey(val, key string, parentPath []any, ctx *eventCtx) (string,
 		idx, ok := intSeg(parentPath[1])
 		if ok && (key == "content" || key == "reasoning" || key == "reasoning_content" || key == "refusal") {
 			return fmt.Sprintf("openai|choices.%d.delta.%s", idx, key), true
+		}
+	}
+	// OpenAI audio transcript: choices[i].delta.audio.transcript
+	if len(parentPath) == 4 && parentPath[0] == "choices" && parentPath[2] == "delta" &&
+		parentPath[3] == "audio" && key == "transcript" {
+		if idx, ok := intSeg(parentPath[1]); ok {
+			return fmt.Sprintf("openai|choices.%d.delta.audio.transcript", idx), true
 		}
 	}
 	// OpenAI tool call arguments: choices[i].delta.tool_calls[j].function.arguments
@@ -417,6 +429,79 @@ func statefulFieldKey(val, key string, parentPath []any, ctx *eventCtx) (string,
 func intSeg(v any) (int, bool) {
 	n, ok := v.(int)
 	return n, ok
+}
+
+func decodeSSEObject(data string, out *map[string]any) error {
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil {
+		return err
+	}
+	if root == nil {
+		return fmt.Errorf("not a JSON object")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("trailing data")
+	}
+	*out = root
+	return nil
+}
+
+func isOpaqueLeaf(key string, parentPath []any) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
+	norm = strings.NewReplacer("_", "", "-", "").Replace(norm)
+	switch norm {
+	case "b64json", "filedata", "inlinedata", "signature", "thoughtsignature", "encryptedcontent":
+		return true
+	}
+	if norm == "data" && len(parentPath) > 0 {
+		if parentKey, ok := parentPath[len(parentPath)-1].(string); ok {
+			switch strings.ToLower(parentKey) {
+			case "audio", "inlinedata", "inline_data", "source":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJSONArgsField(key string, parentPath []any, ctx *eventCtx) bool {
+	if isJSONTextKey(key) {
+		return true
+	}
+	return len(parentPath) == 0 && key == "delta" && strings.HasSuffix(ctx.typ, ".delta") &&
+		strings.Contains(ctx.typ, "function_call_arguments")
+}
+
+func (s *sseStream) isJSONArgsProc(key string) bool {
+	f := s.procs[key]
+	return f != nil && f.pipe != nil && f.pipe.jsonArgs
+}
+
+func (s *sseStream) processScalarLeaf(v any, key string) any {
+	if !s.session.FilterResponse || isStructuralKey(key) {
+		return v
+	}
+	var numStr string
+	switch n := v.(type) {
+	case json.Number:
+		numStr = n.String()
+	case float64:
+		numStr = strconv.FormatFloat(n, 'f', -1, 64)
+	default:
+		return v
+	}
+	entity, ok := sensitiveKeyType(key)
+	if !ok || !s.session.eng.keyEntityEnabled(entity) {
+		return v
+	}
+	if isPlaceholderValue(numStr) {
+		return v
+	}
+	s.session.record("response", entity, 1)
+	return "[REDACTED_" + string(entity) + "]"
 }
 
 func (s *sseStream) flushProc(key string) []byte {

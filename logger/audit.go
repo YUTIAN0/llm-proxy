@@ -53,21 +53,66 @@ type AuditEntry struct {
 var (
 	auditMu      sync.Mutex
 	auditWriters sync.Map // path -> *Rotator
+	auditSinkMu  sync.RWMutex
+	auditSink    AuditSink
 )
+
+// AuditSink receives completed audit entries for durable persistence.
+type AuditSink interface {
+	WriteAudit(entry AuditEntry) error
+}
+
+// SetAuditSink installs or clears the persistent audit sink.
+func SetAuditSink(sink AuditSink) {
+	auditSinkMu.Lock()
+	auditSink = sink
+	auditSinkMu.Unlock()
+}
+
+// HasAuditSink reports whether a persistent audit sink is installed.
+func HasAuditSink() bool {
+	auditSinkMu.RLock()
+	sink := auditSink
+	auditSinkMu.RUnlock()
+	return sink != nil
+}
+
+func currentAuditSink() AuditSink {
+	auditSinkMu.RLock()
+	sink := auditSink
+	auditSinkMu.RUnlock()
+	return sink
+}
 
 // WriteAudit appends an audit entry to the JSONL file, reusing a pooled
 // rotating writer per path instead of opening/closing the file per request.
+// When a persistent audit sink is installed, the entry is also delivered there.
 func WriteAudit(entry AuditEntry, auditFile string) error {
-	if auditFile == "" {
+	sink := currentAuditSink()
+	if auditFile == "" && sink == nil {
 		return nil
 	}
 
-	b, err := json.Marshal(entry)
-	if err != nil {
-		return err
+	var fileErr error
+	if auditFile != "" {
+		b, err := json.Marshal(entry)
+		if err != nil {
+			fileErr = err
+		} else {
+			fileErr = appendAuditFile(auditFile, append(b, '\n'))
+		}
 	}
-	b = append(b, '\n')
+	var sinkErr error
+	if sink != nil {
+		sinkErr = sink.WriteAudit(entry)
+	}
+	if fileErr != nil {
+		return fileErr
+	}
+	return sinkErr
+}
 
+func appendAuditFile(auditFile string, b []byte) error {
 	auditMu.Lock()
 	defer auditMu.Unlock()
 
@@ -87,7 +132,6 @@ func WriteAudit(entry AuditEntry, auditFile string) error {
 			rotator = r
 		}
 	}
-
-	_, err = rotator.Write(b)
+	_, err := rotator.Write(b)
 	return err
 }

@@ -88,15 +88,7 @@ func validSecretValue(v string) bool {
 }
 
 func validAssignmentValue(v string) bool {
-	if !validSecretValue(v) {
-		return false
-	}
-	// Unquoted values are more error-prone; require a minimal length.
-	v = strings.TrimSpace(v)
-	if len(v) < 4 {
-		return false
-	}
-	return true
+	return validSecretValue(v)
 }
 
 func validCNIDCard(v string) bool {

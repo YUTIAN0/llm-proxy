@@ -321,3 +321,204 @@ func TestDisabledEngine(t *testing.T) {
 		t.Fatalf("disabled engine = %v, %v", eng, err)
 	}
 }
+
+func TestCustomRuleNameValidation(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []config.SensitiveCustomRuleConfig
+		want  string
+	}{
+		{"numeric suffix", []config.SensitiveCustomRuleConfig{{Name: "FOO_1", Pattern: "x"}}, "must not end with _<digits>"},
+		{"normalized numeric suffix", []config.SensitiveCustomRuleConfig{{Name: "FOO-1", Pattern: "x"}}, "must not end with _<digits>"},
+		{"duplicate normalized", []config.SensitiveCustomRuleConfig{{Name: "A", Pattern: "a"}, {Name: "A_", Pattern: "b"}}, "duplicate rule name"},
+	}
+	for _, tc := range cases {
+		_, err := NewEngine(config.SensitiveFilterConfig{
+			Enabled: true,
+			Rules:   config.SensitiveRulesConfig{Custom: tc.rules},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err=%v want containing %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestShortAssignmentValuesDetected(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	body := `{"messages":[{"role":"user","content":"password=abc secret=xyz password=null secret=true"}]}`
+	out, err := sess.FilterRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	for _, leak := range []string{"password=abc", "secret=xyz"} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("short credential %q leaked: %s", leak, text)
+		}
+	}
+	for _, want := range []string{"password=[REDACTED_PASSWORD_", "secret=[REDACTED_SECRET_", "password=null", "secret=true"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("filtered body missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestNumericSensitiveFieldsFiltering(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	body := `{"model":"m","id":123456,"max_tokens":100,"password":123456,"api_key":987654,"phone":13812345678,"usage":{"total_tokens":10},"messages":[{"role":"user","content":"hi"}]}`
+	out, err := sess.FilterRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(strings.NewReader(string(out)))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("filtered request invalid JSON: %v: %s", err, out)
+	}
+	assertNumber := func(key, want string) {
+		t.Helper()
+		n, ok := m[key].(json.Number)
+		if !ok || n.String() != want {
+			t.Fatalf("%s should stay number %s, got %#v", key, want, m[key])
+		}
+	}
+	assertNumber("id", "123456")
+	assertNumber("max_tokens", "100")
+	usage := m["usage"].(map[string]any)
+	if n, ok := usage["total_tokens"].(json.Number); !ok || n.String() != "10" {
+		t.Fatalf("usage.total_tokens should stay number: %#v", usage["total_tokens"])
+	}
+	for key, prefix := range map[string]string{
+		"password": "[REDACTED_PASSWORD_",
+		"api_key":  "[REDACTED_SECRET_",
+		"phone":    "[REDACTED_PHONE_",
+	} {
+		v, ok := m[key].(string)
+		if !ok || !strings.HasPrefix(v, prefix) {
+			t.Fatalf("%s should be tokenized, got %#v", key, m[key])
+		}
+	}
+
+	respSess := eng.NewSession()
+	resp := `{"id":42,"usage":{"prompt_tokens":3},"password":123456,"api_key":987654,"phone":13812345678,"content":"hello"}`
+	proc := respSess.NewResponseProcessor(false)
+	respOut := append(proc.Feed([]byte(resp)), proc.Flush()...)
+	rdec := json.NewDecoder(strings.NewReader(string(respOut)))
+	rdec.UseNumber()
+	var rm map[string]any
+	if err := rdec.Decode(&rm); err != nil {
+		t.Fatalf("filtered response invalid JSON: %v: %s", err, respOut)
+	}
+	if n, ok := rm["id"].(json.Number); !ok || n.String() != "42" {
+		t.Fatalf("response id should stay number: %#v", rm["id"])
+	}
+	rUsage := rm["usage"].(map[string]any)
+	if n, ok := rUsage["prompt_tokens"].(json.Number); !ok || n.String() != "3" {
+		t.Fatalf("response usage should stay number: %#v", rUsage["prompt_tokens"])
+	}
+	for key, want := range map[string]string{
+		"password": "[REDACTED_PASSWORD]",
+		"api_key":  "[REDACTED_SECRET]",
+		"phone":    "[REDACTED_PHONE]",
+	} {
+		if rm[key] != want {
+			t.Fatalf("response %s = %#v, want %q", key, rm[key], want)
+		}
+	}
+}
+
+func TestToolArgumentsInnerJSONPreserved(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	sess := eng.NewSession()
+	body := `{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"phone\":13812345678,\"email\":\"alice@example.com\",\"password\":\"p@ssw0rd!\",\"note\":\"call 13912345678\"}"}}]}]}`
+	out, err := sess.FilterRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outer map[string]any
+	if err := json.Unmarshal(out, &outer); err != nil {
+		t.Fatalf("outer request invalid JSON: %v: %s", err, out)
+	}
+	msgs := outer["messages"].([]any)
+	tcs := msgs[0].(map[string]any)["tool_calls"].([]any)
+	fn := tcs[0].(map[string]any)["function"].(map[string]any)
+	argsStr := fn["arguments"].(string)
+	argsDec := json.NewDecoder(strings.NewReader(argsStr))
+	argsDec.UseNumber()
+	var args map[string]any
+	if err := argsDec.Decode(&args); err != nil {
+		t.Fatalf("tool arguments became invalid JSON: %v: %s", err, argsStr)
+	}
+	for _, leak := range []string{"13812345678", "alice@example.com", "p@ssw0rd!", "13912345678"} {
+		if strings.Contains(argsStr, leak) {
+			t.Fatalf("tool arguments leaked %q: %s", leak, argsStr)
+		}
+	}
+	phoneTok, _ := args["phone"].(string)
+	emailTok, _ := args["email"].(string)
+	passTok, _ := args["password"].(string)
+	note, _ := args["note"].(string)
+	if !strings.HasPrefix(phoneTok, "[REDACTED_PHONE_") ||
+		!strings.HasPrefix(emailTok, "[REDACTED_EMAIL_") ||
+		!strings.HasPrefix(passTok, "[REDACTED_PASSWORD_") ||
+		!strings.Contains(note, "[REDACTED_PHONE_") {
+		t.Fatalf("unexpected tokenized arguments: %#v", args)
+	}
+
+	newArgs := map[string]any{
+		"phone":    phoneTok,
+		"password": passTok,
+		"email":    "new@example.com",
+		"backup":   map[string]any{"phone": int64(13912345678)},
+	}
+	newArgsJSON, err := json.Marshal(newArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respObj := map[string]any{
+		"choices": []any{map[string]any{
+			"message": map[string]any{
+				"tool_calls": []any{map[string]any{
+					"function": map[string]any{"arguments": string(newArgsJSON)},
+				}},
+			},
+		}},
+	}
+	respBytes, err := json.Marshal(respObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc := sess.NewResponseProcessor(false)
+	respOut := append(proc.Feed(respBytes), proc.Flush()...)
+	for _, leak := range []string{"new@example.com", "13912345678"} {
+		if strings.Contains(string(respOut), leak) {
+			t.Fatalf("response leaked %q: %s", leak, respOut)
+		}
+	}
+	var respOuter map[string]any
+	if err := json.Unmarshal(respOut, &respOuter); err != nil {
+		t.Fatalf("outer response invalid JSON: %v: %s", err, respOut)
+	}
+	choices := respOuter["choices"].([]any)
+	msg := choices[0].(map[string]any)["message"].(map[string]any)
+	tcs = msg["tool_calls"].([]any)
+	fn = tcs[0].(map[string]any)["function"].(map[string]any)
+	respArgsStr := fn["arguments"].(string)
+	var respArgs map[string]any
+	if err := json.Unmarshal([]byte(respArgsStr), &respArgs); err != nil {
+		t.Fatalf("response tool arguments invalid JSON: %v: %s", err, respArgsStr)
+	}
+	if respArgs["phone"] != "13812345678" || respArgs["password"] != "p@ssw0rd!" {
+		t.Fatalf("request tokens not restored in arguments: %#v", respArgs)
+	}
+	if respArgs["email"] != "[REDACTED_EMAIL]" {
+		t.Fatalf("new email in arguments not filtered: %#v", respArgs)
+	}
+	backup := respArgs["backup"].(map[string]any)
+	if backup["phone"] != "[REDACTED_PHONE]" {
+		t.Fatalf("numeric phone in arguments not filtered: %#v", backup)
+	}
+}

@@ -12,13 +12,14 @@ const tokenPrefix = "[REDACTED_"
 // restoration over a byte stream. It holds back a bounded tail so tokens and
 // sensitive spans that straddle chunk boundaries are handled correctly.
 type TextPipeline struct {
-	eng     *Engine
-	vault   *Vault
-	session *Session
-	filter  bool
-	restore bool
-	window  int
-	pending []byte
+	eng      *Engine
+	vault    *Vault
+	session  *Session
+	filter   bool
+	restore  bool
+	window   int
+	pending  []byte
+	jsonArgs bool
 }
 
 func newTextPipeline(eng *Engine, vault *Vault, session *Session, filter, restore bool, window int) *TextPipeline {
@@ -41,6 +42,10 @@ func (p *TextPipeline) Feed(data []byte) []byte {
 	}
 	if !p.filter && !p.restore {
 		return append([]byte(nil), data...)
+	}
+	if p.jsonArgs {
+		p.pending = append(p.pending, data...)
+		return nil
 	}
 	p.pending = append(p.pending, data...)
 	if !p.filter {
@@ -108,6 +113,22 @@ func (p *TextPipeline) Feed(data []byte) []byte {
 func (p *TextPipeline) Flush() []byte {
 	if len(p.pending) == 0 {
 		return nil
+	}
+	if p.jsonArgs {
+		data := p.pending
+		p.pending = nil
+		if p.session != nil && p.session.eng != nil {
+			return p.session.processRawResponse(data)
+		}
+		text := string(data)
+		if p.filter {
+			spans := p.eng.collectSpans(text)
+			return []byte(p.applyFilterAndRestore(text, spans))
+		}
+		if p.restore && p.vault != nil {
+			return []byte(p.vault.restoreTokens(text))
+		}
+		return data
 	}
 	text := string(p.pending)
 	p.pending = nil

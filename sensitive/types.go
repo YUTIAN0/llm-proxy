@@ -57,12 +57,20 @@ func NewEngine(raw config.SensitiveFilterConfig) (*Engine, error) {
 		return nil, nil
 	}
 	e := &Engine{cfg: resolved}
+	seen := make(map[string]bool, len(resolved.Custom))
 	for _, cr := range resolved.Custom {
+		name := sanitizeTypeName(cr.Name)
+		if customRuleNumericSuffixRegex.MatchString(name) {
+			return nil, fmt.Errorf("sensitive custom rule %q: name must not end with _<digits> (conflicts with token format)", cr.Name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("sensitive custom rule %q: duplicate rule name", cr.Name)
+		}
+		seen[name] = true
 		re, err := regexp.Compile(cr.Pattern)
 		if err != nil {
 			return nil, fmt.Errorf("sensitive custom rule %q: %w", cr.Name, err)
 		}
-		name := sanitizeTypeName(cr.Name)
 		e.custom = append(e.custom, compiledCustom{
 			entity:  EntityType("CUSTOM_" + name),
 			re:      re,
@@ -71,6 +79,8 @@ func NewEngine(raw config.SensitiveFilterConfig) (*Engine, error) {
 	}
 	return e, nil
 }
+
+var customRuleNumericSuffixRegex = regexp.MustCompile(`_[0-9]+$`)
 
 func sanitizeTypeName(name string) string {
 	var b strings.Builder
