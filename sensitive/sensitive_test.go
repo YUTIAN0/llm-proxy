@@ -430,6 +430,54 @@ func TestNumericSensitiveFieldsFiltering(t *testing.T) {
 	}
 }
 
+func TestDeterministicTokenNumbering(t *testing.T) {
+	reqBody := []byte(`{"model":"m","ctx":{"pwd":"secret-c","password":"secret-a","passcode":"secret-b"}}`)
+	want := map[string]string{
+		"passcode": "[REDACTED_PASSWORD_1]",
+		"password": "[REDACTED_PASSWORD_2]",
+		"pwd":      "[REDACTED_PASSWORD_3]",
+	}
+	for i := 0; i < 25; i++ {
+		eng := newTestEngine(t, nil)
+		sess := eng.NewSession()
+		out, err := sess.FilterRequest(reqBody)
+		if err != nil {
+			t.Fatalf("FilterRequest: %v", err)
+		}
+		var parsed struct {
+			Ctx map[string]string `json:"ctx"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("invalid request JSON %s: %v", out, err)
+		}
+		for k, v := range want {
+			if parsed.Ctx[k] != v {
+				t.Fatalf("request key %s = %q, want %q", k, parsed.Ctx[k], v)
+			}
+		}
+	}
+}
+
+func TestDeterministicSSEFlushOrder(t *testing.T) {
+	eng := newTestEngine(t, nil)
+	event := "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"thinking\":\"think[REDACTED_EMAIL_\",\"text\":\"hello[REDACTED_EMAIL_\"}}\n\n"
+	stop := "data: {\"type\":\"message_stop\"}\n\n"
+	for i := 0; i < 25; i++ {
+		sess := eng.NewSession()
+		proc := sess.NewResponseProcessor(true)
+		out := append(proc.Feed([]byte(event)), proc.Feed([]byte(stop))...)
+		out = append(out, proc.Flush()...)
+		textFlush := strings.Index(string(out), `"text":"hello[REDACTED_EMAIL_"`)
+		thinkFlush := strings.Index(string(out), `"thinking":"think[REDACTED_EMAIL_"`)
+		if textFlush < 0 || thinkFlush < 0 {
+			t.Fatalf("expected both flushed tails, got: %s", out)
+		}
+		if textFlush > thinkFlush {
+			t.Fatalf("flush order not deterministic (text after thinking): %s", out)
+		}
+	}
+}
+
 func TestToolArgumentsInnerJSONPreserved(t *testing.T) {
 	eng := newTestEngine(t, nil)
 	sess := eng.NewSession()

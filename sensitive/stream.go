@@ -303,7 +303,13 @@ func renderSSEBlock(prefix []string, payload string) string {
 func (s *sseStream) rewriteValue(v any, key string, path []any, ctx *eventCtx) any {
 	switch x := v.(type) {
 	case map[string]any:
-		for k, child := range x {
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			child := x[k]
 			switch childVal := child.(type) {
 			case map[string]any, []any:
 				x[k] = s.rewriteValue(childVal, k, appendPath(path, k), ctx)

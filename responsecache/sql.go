@@ -337,7 +337,7 @@ func (s *sqlStore) Put(ctx context.Context, key string, entry Entry, maxEntries,
 		}
 		var keys []string
 		for rows.Next() {
-			if maxEntries > 0 && count <= int64(maxEntries) && (maxTotalBytes == 0 || totalBytes <= int64(maxTotalBytes)) {
+			if (maxEntries <= 0 || count <= int64(maxEntries)) && (maxTotalBytes <= 0 || totalBytes <= int64(maxTotalBytes)) {
 				break
 			}
 			var k string

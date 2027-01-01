@@ -295,6 +295,84 @@ func TestSQLiteCacheMaxTotalBytes(t *testing.T) {
 	}
 }
 
+func TestMemoryCacheOutOfOrderExpiryPurge(t *testing.T) {
+	ctx := context.Background()
+	st := newMemoryStore()
+	t.Cleanup(func() { _ = st.Close() })
+	base := time.Now()
+	// Simulate concurrent Cache.Put timestamp inversion: a later-expiring
+	// entry is inserted before an earlier-expiring one.
+	if err := st.Put(ctx, "late", Entry{Body: []byte("late"), CreatedAt: base, ExpiresAt: base.Add(time.Hour)}, 10, 0); err != nil {
+		t.Fatalf("put late: %v", err)
+	}
+	if err := st.Put(ctx, "early", Entry{Body: []byte("early"), CreatedAt: base, ExpiresAt: base.Add(time.Minute)}, 10, 0); err != nil {
+		t.Fatalf("put early: %v", err)
+	}
+	if err := st.Put(ctx, "mid", Entry{Body: []byte("mid"), CreatedAt: base, ExpiresAt: base.Add(2 * time.Minute)}, 10, 0); err != nil {
+		t.Fatalf("put mid: %v", err)
+	}
+	cutoff := base.Add(90 * time.Second)
+	removed, err := st.DeleteExpired(ctx, cutoff)
+	if err != nil || removed != 1 {
+		t.Fatalf("delete expired: removed=%d err=%v", removed, err)
+	}
+	if _, ok, _ := st.Get(ctx, "early", cutoff); ok {
+		t.Fatal("expected early entry purged")
+	}
+	for _, k := range []string{"mid", "late"} {
+		if _, ok, _ := st.Get(ctx, k, cutoff); !ok {
+			t.Fatalf("expected %s still present", k)
+		}
+	}
+	count, totalBytes, err := st.Count(ctx, cutoff)
+	if err != nil || count != 2 || totalBytes != 7 {
+		t.Fatalf("unexpected count after out-of-order purge: count=%d bytes=%d err=%v", count, totalBytes, err)
+	}
+	count, totalBytes, err = st.Count(ctx, base.Add(2*time.Hour))
+	if err != nil || count != 0 || totalBytes != 0 {
+		t.Fatalf("expected all entries purged: count=%d bytes=%d err=%v", count, totalBytes, err)
+	}
+}
+
+func TestSQLiteCacheEvictionGuardWhenMaxEntriesDisabled(t *testing.T) {
+	ctx := context.Background()
+	st, err := openSQLStore("sqlite", filepath.Join(t.TempDir(), "guard.db"))
+	if err != nil {
+		t.Fatalf("open sqlite store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now()
+	put := func(key, body string) {
+		t.Helper()
+		entry := Entry{
+			StatusCode: 200,
+			Body:       []byte(body),
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(time.Minute),
+		}
+		if err := st.Put(ctx, key, entry, 0, 10); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+	put("a", "aaaaaa")
+	time.Sleep(2 * time.Millisecond)
+	put("b", "bbbb")
+	time.Sleep(2 * time.Millisecond)
+	put("c", "ccc")
+	if _, ok, err := st.Get(ctx, "a", time.Now()); err != nil || ok {
+		t.Fatalf("expected oldest entry evicted: ok=%v err=%v", ok, err)
+	}
+	for _, key := range []string{"b", "c"} {
+		if _, ok, err := st.Get(ctx, key, time.Now()); err != nil || !ok {
+			t.Fatalf("expected %s retained: ok=%v err=%v", key, ok, err)
+		}
+	}
+	count, totalBytes, err := st.Count(ctx, time.Now())
+	if err != nil || count != 2 || totalBytes != 7 {
+		t.Fatalf("unexpected count after byte eviction: count=%d bytes=%d err=%v", count, totalBytes, err)
+	}
+}
+
 func TestSQLiteCacheTTLAndDeleteExpired(t *testing.T) {
 	ctx := context.Background()
 	c := newTestCache(t, Options{

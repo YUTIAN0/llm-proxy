@@ -28,6 +28,7 @@ import (
 var configPtr atomic.Pointer[config.Config]
 
 type relayRuntime struct {
+	cfg         *config.Config
 	timeout     time.Duration
 	retryPolicy retryPolicy
 	promptCache config.PromptCacheResolved
@@ -50,6 +51,7 @@ func buildRelayRuntime(cfg *config.Config) *relayRuntime {
 		return &relayRuntime{promptCache: (config.PromptCacheConfig{}).Resolved()}
 	}
 	rt := &relayRuntime{
+		cfg:         cfg,
 		retryPolicy: retryPolicyFromConfig(cfg),
 		promptCache: cfg.PromptCache.Resolved(),
 		auditFile:   cfg.Log.AuditFile,
@@ -68,6 +70,20 @@ func currentRuntime() *relayRuntime {
 
 func currentConfig() *config.Config {
 	return configPtr.Load()
+}
+
+// currentConfigSnapshot returns config and retry policy from the same runtime
+// snapshot so requests never combine fields from two different reloads.
+func currentConfigSnapshot() (*config.Config, retryPolicy) {
+	if rt := currentRuntime(); rt != nil {
+		cfg := rt.cfg
+		if cfg == nil {
+			cfg = currentConfig()
+		}
+		return cfg, rt.retryPolicy
+	}
+	cfg := currentConfig()
+	return cfg, retryPolicyFromConfig(cfg)
 }
 
 func currentAuditFile() string {
@@ -113,7 +129,7 @@ func RelayHandler(c *gin.Context) {
 		return
 	}
 
-	cfg := currentConfig()
+	cfg, policy := currentConfigSnapshot()
 	if cfg == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "relay not configured"})
 		return
@@ -380,7 +396,6 @@ func RelayHandler(c *gin.Context) {
 	if maxAttempts > len(candidates) {
 		maxAttempts = len(candidates)
 	}
-	policy := currentRetryPolicy()
 
 	var lastErr error
 	allBusy := true

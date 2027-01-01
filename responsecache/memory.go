@@ -54,23 +54,39 @@ func (m *memoryStore) deleteLocked(key string) {
 	}
 }
 
+// appendNodeLocked inserts an entry in ascending ExpiresAt order so the head
+// is always the next entry to expire. The common case appends at the tail in
+// O(1); concurrent Put ordering inversions insert in place instead.
 func (m *memoryStore) appendNodeLocked(key string, entry Entry) {
 	n := &memNode{key: key, entry: entry}
-	if m.tail == nil {
+	switch {
+	case m.tail == nil:
 		m.head = n
 		m.tail = n
-	} else {
+	case !entry.ExpiresAt.Before(m.tail.entry.ExpiresAt):
 		n.prev = m.tail
 		m.tail.next = n
 		m.tail = n
+	default:
+		cur := m.tail
+		for cur.prev != nil && entry.ExpiresAt.Before(cur.prev.entry.ExpiresAt) {
+			cur = cur.prev
+		}
+		n.next = cur
+		n.prev = cur.prev
+		if cur.prev != nil {
+			cur.prev.next = n
+		} else {
+			m.head = n
+		}
+		cur.prev = n
 	}
 	m.entries[key] = n
 	m.totalBytes += int64(len(entry.Body))
 }
 
-// purgeExpiredHeadLocked drops expired entries from the oldest end. All
-// entries share the cache's fixed TTL and are linked in creation order, so
-// expired entries always accumulate at the head.
+// purgeExpiredHeadLocked drops expired entries from the head. Entries are
+// kept sorted by ExpiresAt, so expired entries always accumulate at the head.
 func (m *memoryStore) purgeExpiredHeadLocked(now time.Time) int64 {
 	var removed int64
 	for m.head != nil && !m.head.entry.ExpiresAt.After(now) {

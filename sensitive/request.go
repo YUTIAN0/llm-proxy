@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"sort"
 	"strings"
 )
 
@@ -62,9 +63,14 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 func (s *Session) filterJSONValue(v any, key string) (any, bool, error) {
 	switch x := v.(type) {
 	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		changed := false
-		for k, v := range x {
-			nv, ch, err := s.filterJSONValue(v, k)
+		for _, k := range keys {
+			nv, ch, err := s.filterJSONValue(x[k], k)
 			if err != nil {
 				return nil, false, err
 			}

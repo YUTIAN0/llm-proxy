@@ -129,10 +129,10 @@ func currentRetryPolicy() retryPolicy {
 }
 
 func shouldRetryStatus(status int) bool {
-	if currentConfig() == nil {
+	cfg, p := currentConfigSnapshot()
+	if cfg == nil {
 		return false
 	}
-	p := currentRetryPolicy()
 	return p.enabled && p.retryableStatus(status)
 }
 

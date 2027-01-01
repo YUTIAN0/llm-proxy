@@ -55,15 +55,21 @@ func extractAndRewriteModel(body []byte, contentType string) (model string, stre
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		// Lightweight probe first: most requests have no model alias, so we
 		// avoid materializing the full map unless a rewrite is required.
+		// RawMessage keeps non-string model / non-bool stream values from
+		// failing the request, matching the previous map-based behavior.
 		var probe struct {
-			Model  string `json:"model"`
-			Stream bool   `json:"stream"`
+			Model  json.RawMessage `json:"model"`
+			Stream json.RawMessage `json:"stream"`
 		}
 		if err := json.Unmarshal(body, &probe); err != nil {
 			return "", false, body, contentType, err
 		}
-		model = probe.Model
-		stream = probe.Stream
+		if len(probe.Model) > 0 {
+			_ = json.Unmarshal(probe.Model, &model)
+		}
+		if len(probe.Stream) > 0 {
+			_ = json.Unmarshal(probe.Stream, &stream)
+		}
 		resolved := channel.ResolveModelAlias(model)
 		if model != "" && resolved != model {
 			var req map[string]any
@@ -199,7 +205,7 @@ func setupPassthroughHeaders(req *http.Request, c *gin.Context, ch *config.Chann
 // protocol conversion while applying routing, auth, retries and accounting.
 func RelayPassthroughHandler(c *gin.Context) {
 	startTime := time.Now()
-	cfg := currentConfig()
+	cfg, policy := currentConfigSnapshot()
 	if cfg == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "relay not configured"})
 		return
@@ -363,7 +369,6 @@ func RelayPassthroughHandler(c *gin.Context) {
 	if maxAttempts > len(candidates) {
 		maxAttempts = len(candidates)
 	}
-	policy := currentRetryPolicy()
 
 	var lastErr error
 	allBusy := true

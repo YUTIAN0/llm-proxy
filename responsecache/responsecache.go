@@ -194,10 +194,10 @@ func (c *Cache) Put(ctx context.Context, key string, entry Entry) error {
 		c.skipped.Add(1)
 		return nil
 	}
+	entry.Body = append([]byte(nil), entry.Body...)
 	now := time.Now()
 	entry.CreatedAt = now
 	entry.ExpiresAt = now.Add(c.ttl)
-	entry.Body = append([]byte(nil), entry.Body...)
 	if err := c.store.Put(ctx, key, entry, c.maxEntries, c.maxTotalBytes); err != nil {
 		c.errors.Add(1)
 		return err

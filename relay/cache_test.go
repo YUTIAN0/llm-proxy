@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -529,6 +530,85 @@ func TestApplyPromptCacheToJSON(t *testing.T) {
 	applyPromptCacheBetaHeader(&h, &RelayInfo{PromptCacheExtendedTTL: true})
 	if got := h.Get("Anthropic-Beta"); got != "some-other-beta,"+anthropicExtendedCacheTTLBeta {
 		t.Fatalf("merged beta header = %q", got)
+	}
+}
+
+func TestCanonicalCacheBodyMatchesJSONRoundTrip(t *testing.T) {
+	legacy := func(body []byte) []byte {
+		t.Helper()
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("legacy decode %s: %v", body, err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			t.Fatalf("legacy trailing data in %s: %v", body, err)
+		}
+		out, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("legacy marshal %s: %v", body, err)
+		}
+		return out
+	}
+	cases := []string{
+		`{"b":1,"a":2,"nested":{"z":[1,2,{"y":true,"x":null}],"a":"v"}}`,
+		` { "html" : "<a href=\"x\">&</a>", "ws" : " tab\tline\n" } `,
+		`{"esc":"\u2028\u2029\u003c\u003e\u0026\/\b\f\r\u0001","uni":"中文😀","sur":"\ud83d\ude00"}`,
+		`{"nums":[0,-0,1.50,1e10,1E+10,1e-7,123456789012345678901234567890,-0.0,1.7976931348623157e308]}`,
+		`{"dup":1,"dup":2,"a":3}`,
+		`[{},[],{"k":"v"},[true,false,null]]`,
+		`{"empty":"","slash":"a/b","quote":"a\"b","back":"a\\b"}`,
+	}
+	for _, tc := range cases {
+		body := []byte(tc)
+		got := canonicalCacheBody(body)
+		want := legacy(body)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("canonical mismatch for %s:\ngot:  %s\nwant: %s", tc, got, want)
+		}
+	}
+	literalLS := []byte("{\"lit\":\"\u2028\u2029\"}")
+	if got, want := canonicalCacheBody(literalLS), legacy(literalLS); !bytes.Equal(got, want) {
+		t.Fatalf("canonical mismatch for literal U+2028/U+2029:\ngot:  %s\nwant: %s", got, want)
+	}
+	for _, invalid := range []string{`{"a":`, `{} {}`, `{"a":1,}`, `{"a":01}`, ` 123`, `"str"`} {
+		body := []byte(invalid)
+		if got := canonicalCacheBody(body); !bytes.Equal(got, body) {
+			t.Fatalf("invalid input %s altered: %s", invalid, got)
+		}
+	}
+}
+
+func TestExtractAndRewriteModelTolerantProbe(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantModel  string
+		wantStream bool
+	}{
+		{"non-string model and stream", `{"model":123,"stream":"yes","input":"hi"}`, "", false},
+		{"null model and bool stream", `{"model":null,"stream":true}`, "", true},
+		{"normal model", `{"model":"__probe_model_no_alias__","stream":true}`, "__probe_model_no_alias__", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			model, stream, outBody, outContentType, err := extractAndRewriteModel(body, "application/json")
+			if err != nil {
+				t.Fatalf("extractAndRewriteModel error: %v", err)
+			}
+			if model != tc.wantModel || stream != tc.wantStream {
+				t.Fatalf("model=%q stream=%v, want %q %v", model, stream, tc.wantModel, tc.wantStream)
+			}
+			if !bytes.Equal(outBody, body) || outContentType != "application/json" {
+				t.Fatalf("unexpected body/content-type rewrite: %s %q", outBody, outContentType)
+			}
+		})
+	}
+	if _, _, _, _, err := extractAndRewriteModel([]byte(`{"model":`), "application/json"); err == nil {
+		t.Fatal("expected error for malformed JSON body")
 	}
 }
 
